@@ -1,28 +1,28 @@
 import { Book, BookCategory } from '../types';
 
 export function formatBookMarkdown(book: Book): string {
-  let md = `**${book.title} — ${book.author}**\n`;
+  let md = `**${book.title} by ${book.author}**\n`;
   md += `*${book.thesis}*\n\n`;
 
   md += `**Summary**\n`;
   book.structure.forEach((part) => {
-    md += `- **Part ${part.partNumber}: ${part.partTitle}**\n`;
-    md += `  - ${part.keyIdea}\n`;
+    md += `* **Part ${part.partNumber}: ${part.partTitle}**\n`;
+    md += `  * ${part.keyIdea}\n`;
     if (part.realLifeExample) {
-      md += `  - Example: ${part.realLifeExample}\n`;
+      md += `  * Example: ${part.realLifeExample}\n`;
     }
-    md += `  - Takeaway: ${part.whyItMatters}\n`;
+    md += `  * Takeaway: ${part.whyItMatters}\n`;
   });
 
   md += `\n**Key Takeaways**\n`;
-  book.keyInsights.forEach((insight) => {
-    md += `- ${insight}\n`;
+  book.keyInsights.forEach((insight, idx) => {
+    md += `${idx + 1}. ${insight}\n`;
   });
 
   if (book.dailyImplementation && book.dailyImplementation.length > 0) {
     md += `\n**Implement in Daily Life**\n`;
-    book.dailyImplementation.forEach((step) => {
-      md += `- ${step}\n`;
+    book.dailyImplementation.forEach((step, idx) => {
+      md += `${idx + 1}. ${step}\n`;
     });
   }
 
@@ -74,7 +74,7 @@ function pickConciseSentence(text: string, maxLength: number): string {
   const sliced = candidate.slice(0, maxLength - 1);
   const lastSpace = sliced.lastIndexOf(' ');
   const safeSlice = lastSpace > 40 ? sliced.slice(0, lastSpace) : sliced;
-  return `${safeSlice.replace(/[,;:\-]+$/, '')}…`;
+  return `${safeSlice.replace(/[,;:]+$/, '')}…`;
 }
 
 export function formatBookShareSnippet(
@@ -108,7 +108,7 @@ export function formatBookShareSnippet(
     135
   );
 
-  const lines = [`"${book.title}" by ${book.author} — ${thesisHook}`];
+  const lines = [`"${book.title}" by ${book.author}: ${thesisHook}`];
   if (standoutInsight) {
     lines.push(`Key takeaway: ${standoutInsight}`);
   }
@@ -188,206 +188,259 @@ export interface CoverDesign {
   motifFill: string;
 }
 
-export function getBookCoverDesign(title: string, category: BookCategory): CoverDesign {
+const DIVERSE_COVER_PALETTES: CoverDesign[] = [
+  {
+    // 1. Deep Cobalt Sapphire
+    bgGradient: 'from-[#1B4F9C] to-[#0E2B5C]',
+    textColor: '#FFFFFF',
+    authorColor: '#D6E6FF',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'coins',
+    stageBg: 'from-[#EDF3FC] to-[#DFE9FA]',
+    motifStroke: '#1B4F9C',
+    motifFill: '#96B9F2',
+  },
+  {
+    // 2. Emerald Forest
+    bgGradient: 'from-[#166D52] to-[#0C4030]',
+    textColor: '#FFFFFF',
+    authorColor: '#C8F0E2',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'orbit',
+    stageBg: 'from-[#ECF8F3] to-[#DAF1E7]',
+    motifStroke: '#166D52',
+    motifFill: '#8BD3BA',
+  },
+  {
+    // 3. Terracotta Crimson
+    bgGradient: 'from-[#B54338] to-[#78241C]',
+    textColor: '#FFFFFF',
+    authorColor: '#FADAD7',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'duality',
+    stageBg: 'from-[#FCF1F0] to-[#F6DFDD]',
+    motifStroke: '#B54338',
+    motifFill: '#E39B94',
+  },
+  {
+    // 4. Warm Amber Saffron
+    bgGradient: 'from-[#B86814] to-[#7D4208]',
+    textColor: '#FFFFFF',
+    authorColor: '#FCE8CE',
+    accentBorder: 'rgba(255,255,255,0.24)',
+    motif: 'crest',
+    stageBg: 'from-[#FDF5EB] to-[#F8E7D2]',
+    motifStroke: '#B86814',
+    motifFill: '#E6B37A',
+  },
+  {
+    // 5. Deep Velvet Plum
+    bgGradient: 'from-[#6D357D] to-[#421B4D]',
+    textColor: '#FFFFFF',
+    authorColor: '#EFD7F7',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'lattice',
+    stageBg: 'from-[#F7EFFB] to-[#ECDDF5]',
+    motifStroke: '#6D357D',
+    motifFill: '#CA9AD8',
+  },
+  {
+    // 6. Peacock Teal
+    bgGradient: 'from-[#0E7480] to-[#074850]',
+    textColor: '#FFFFFF',
+    authorColor: '#C9F1F6',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'loop',
+    stageBg: 'from-[#EBF8FA] to-[#D8F0F3]',
+    motifStroke: '#0E7480',
+    motifFill: '#88CDD6',
+  },
+  {
+    // 7. Burgundy Rosewood
+    bgGradient: 'from-[#8C2847] to-[#571429]',
+    textColor: '#FFFFFF',
+    authorColor: '#FAD5E0',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'diagonal',
+    stageBg: 'from-[#FBF0F3] to-[#F4DDE4]',
+    motifStroke: '#8C2847',
+    motifFill: '#D98CA3',
+  },
+  {
+    // 8. Sunset Tangerine Flame
+    bgGradient: 'from-[#C84E1D] to-[#872E0C]',
+    textColor: '#FFFFFF',
+    authorColor: '#FFE1D3',
+    accentBorder: 'rgba(255,255,255,0.24)',
+    motif: 'orbit',
+    stageBg: 'from-[#FDF2EC] to-[#F8E2D6]',
+    motifStroke: '#C84E1D',
+    motifFill: '#EA9E7E',
+  },
+  {
+    // 9. Midnight Indigo Iris
+    bgGradient: 'from-[#423D9E] to-[#262366]',
+    textColor: '#FFFFFF',
+    authorColor: '#DDD9FC',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'gears',
+    stageBg: 'from-[#F1F0FC] to-[#E3E1FA]',
+    motifStroke: '#423D9E',
+    motifFill: '#9F9BE6',
+  },
+  {
+    // 10. Sage Olive Moss
+    bgGradient: 'from-[#4A6B36] to-[#2C421F]',
+    textColor: '#FFFFFF',
+    authorColor: '#DCEBD1',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'matrix',
+    stageBg: 'from-[#F2F7EE] to-[#E4EFE0]',
+    motifStroke: '#4A6B36',
+    motifFill: '#A6C493',
+  },
+  {
+    // 11. Cerulean Ocean Azure
+    bgGradient: 'from-[#0069BA] to-[#004178]',
+    textColor: '#FFFFFF',
+    authorColor: '#D2EBFF',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'loop',
+    stageBg: 'from-[#ECF6FF] to-[#DAECFD]',
+    motifStroke: '#0069BA',
+    motifFill: '#88BFEF',
+  },
+  {
+    // 12. Roasted Chestnut Copper
+    bgGradient: 'from-[#7E4A25] to-[#4E2C13]',
+    textColor: '#FFFFFF',
+    authorColor: '#F3DFCF',
+    accentBorder: 'rgba(255,255,255,0.24)',
+    motif: 'crest',
+    stageBg: 'from-[#F9F3EE] to-[#EFE4DA]',
+    motifStroke: '#7E4A25',
+    motifFill: '#CFA688',
+  },
+  {
+    // 13. Steel Nordic Slate
+    bgGradient: 'from-[#35516E] to-[#1D3145]',
+    textColor: '#FFFFFF',
+    authorColor: '#D2E2F2',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'matrix',
+    stageBg: 'from-[#EFF4F8] to-[#E0EAF2]',
+    motifStroke: '#35516E',
+    motifFill: '#95B0CB',
+  },
+  {
+    // 14. Marigold Bronze Gold
+    bgGradient: 'from-[#9A7114] to-[#634607]',
+    textColor: '#FFFFFF',
+    authorColor: '#FAF0CA',
+    accentBorder: 'rgba(255,255,255,0.24)',
+    motif: 'coins',
+    stageBg: 'from-[#FBF7E9] to-[#F5ECCF]',
+    motifStroke: '#9A7114',
+    motifFill: '#D9BC72',
+  },
+  {
+    // 15. Berry Magenta Mulberry
+    bgGradient: 'from-[#913067] to-[#5B1A3F]',
+    textColor: '#FFFFFF',
+    authorColor: '#F9D8EB',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'duality',
+    stageBg: 'from-[#FBF0F6] to-[#F4DEEB]',
+    motifStroke: '#913067',
+    motifFill: '#D892B9',
+  },
+  {
+    // 16. Juniper Pine Teal
+    bgGradient: 'from-[#1F6A63] to-[#10403B]',
+    textColor: '#FFFFFF',
+    authorColor: '#CBEFE9',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'diagonal',
+    stageBg: 'from-[#ECF8F6] to-[#D9F0EC]',
+    motifStroke: '#1F6A63',
+    motifFill: '#8AC9C3',
+  },
+  {
+    // 17. Coral Garnet Punch
+    bgGradient: 'from-[#C7384F] to-[#821E2E]',
+    textColor: '#FFFFFF',
+    authorColor: '#FFD9DF',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'gears',
+    stageBg: 'from-[#FDF0F2] to-[#F8DEE2]',
+    motifStroke: '#C7384F',
+    motifFill: '#E892A0',
+  },
+  {
+    // 18. Graphite Obsidian Gold
+    bgGradient: 'from-[#2C2C2E] to-[#141416]',
+    textColor: '#FFFFFF',
+    authorColor: '#D8D8DE',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'monolith',
+    stageBg: 'from-[#F1F1F5] to-[#E5E5EC]',
+    motifStroke: '#2C2C2E',
+    motifFill: '#AEAEB6',
+  },
+];
+
+function hashTitleToPaletteIndex(title: string): number {
+  const clean = (title || 'book').trim().toLowerCase();
+  let hash = 2166136261;
+  for (let i = 0; i < clean.length; i++) {
+    hash ^= clean.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return Math.abs(hash) % DIVERSE_COVER_PALETTES.length;
+}
+
+export function getBookCoverDesign(title: string, _category: BookCategory): CoverDesign {
   const t = title.toLowerCase();
 
-  if (t.includes('psychology of money')) {
-    return {
-      bgGradient: 'from-[#1C4D8D] to-[#0F2C59]',
-      textColor: '#FFFFFF',
-      authorColor: '#D6E4FF',
-      accentBorder: 'rgba(255,255,255,0.22)',
-      motif: 'coins',
-      stageBg: 'from-[#EFF4FC] to-[#E3ECFA]',
-      motifStroke: '#1C4D8D',
-      motifFill: '#9DBDF2',
-    };
-  }
+  if (t.includes('psychology of money')) return DIVERSE_COVER_PALETTES[0];
+  if (t.includes('atomic habits')) return DIVERSE_COVER_PALETTES[1];
+  if (t.includes('zero to one')) return DIVERSE_COVER_PALETTES[17];
+  if (t.includes('thinking, fast and slow') || t.includes('thinking fast and slow')) return DIVERSE_COVER_PALETTES[2];
+  if (t.includes('intelligent investor')) return DIVERSE_COVER_PALETTES[9];
+  if (t.includes('principles')) return DIVERSE_COVER_PALETTES[12];
+  if (t.includes('high output')) return DIVERSE_COVER_PALETTES[8];
+  if (t.includes('lean startup')) return DIVERSE_COVER_PALETTES[10];
+  if (t.includes('poor charlie') || t.includes('munger')) return DIVERSE_COVER_PALETTES[11];
+  if (t.includes('hard thing')) return DIVERSE_COVER_PALETTES[6];
+  if (t.includes('never split')) return DIVERSE_COVER_PALETTES[16];
+  if (t.includes('antifragile')) return DIVERSE_COVER_PALETTES[4];
+  if (t.includes('good to great')) return DIVERSE_COVER_PALETTES[3];
+  if (t.includes('most important thing')) return DIVERSE_COVER_PALETTES[5];
+  if (t.includes('shoe dog')) return DIVERSE_COVER_PALETTES[7];
+  if (t.includes('deep work')) return DIVERSE_COVER_PALETTES[15];
+  if (t.includes('naval ravikant')) return DIVERSE_COVER_PALETTES[13];
+  if (t.includes('influence')) return DIVERSE_COVER_PALETTES[14];
+  if (t.includes('search for meaning')) return {
+    bgGradient: 'from-[#9A512B] to-[#5F2E14]',
+    textColor: '#FFFFFF',
+    authorColor: '#FADEC9',
+    accentBorder: 'rgba(255,255,255,0.24)',
+    motif: 'crest',
+    stageBg: 'from-[#FBF2EC] to-[#F3E1D6]',
+    motifStroke: '#9A512B',
+    motifFill: '#DFA586',
+  };
+  if (t.includes('random walk')) return {
+    bgGradient: 'from-[#116487] to-[#083D54]',
+    textColor: '#FFFFFF',
+    authorColor: '#CBEBF8',
+    accentBorder: 'rgba(255,255,255,0.22)',
+    motif: 'coins',
+    stageBg: 'from-[#ECF7FB] to-[#D8EEF7]',
+    motifStroke: '#116487',
+    motifFill: '#87C5DF',
+  };
 
-  if (t.includes('atomic habits')) {
-    return {
-      bgGradient: 'from-[#1F6E58] to-[#114234]',
-      textColor: '#FFFFFF',
-      authorColor: '#CBEADF',
-      accentBorder: 'rgba(255,255,255,0.22)',
-      motif: 'orbit',
-      stageBg: 'from-[#EDF7F3] to-[#DFF0E8]',
-      motifStroke: '#1F6E58',
-      motifFill: '#93D1BD',
-    };
-  }
-
-  if (t.includes('zero to one')) {
-    return {
-      bgGradient: 'from-[#2C2C2E] to-[#141416]',
-      textColor: '#FFFFFF',
-      authorColor: '#D1D1D6',
-      accentBorder: 'rgba(255,255,255,0.2)',
-      motif: 'monolith',
-      stageBg: 'from-[#F0F1F5] to-[#E5E7EE]',
-      motifStroke: '#2C2C2E',
-      motifFill: '#AEAEB2',
-    };
-  }
-
-  if (t.includes('thinking, fast and slow') || t.includes('thinking fast and slow')) {
-    return {
-      bgGradient: 'from-[#B8453B] to-[#7D261F]',
-      textColor: '#FFFFFF',
-      authorColor: '#FADAD7',
-      accentBorder: 'rgba(255,255,255,0.22)',
-      motif: 'duality',
-      stageBg: 'from-[#FCF1F0] to-[#F7E2E0]',
-      motifStroke: '#B8453B',
-      motifFill: '#E6A19B',
-    };
-  }
-
-  if (t.includes('intelligent investor')) {
-    return {
-      bgGradient: 'from-[#265B43] to-[#163829]',
-      textColor: '#FFFFFF',
-      authorColor: '#D2E8DD',
-      accentBorder: 'rgba(255,255,255,0.25)',
-      motif: 'crest',
-      stageBg: 'from-[#EEF6F2] to-[#E0EDE6]',
-      motifStroke: '#265B43',
-      motifFill: '#96C7B0',
-    };
-  }
-
-  if (t.includes('principles')) {
-    return {
-      bgGradient: 'from-[#3A4A63] to-[#202B3D]',
-      textColor: '#FFFFFF',
-      authorColor: '#D3DCEB',
-      accentBorder: 'rgba(255,255,255,0.22)',
-      motif: 'matrix',
-      stageBg: 'from-[#EFF2F7] to-[#E2E8F2]',
-      motifStroke: '#3A4A63',
-      motifFill: '#9FB1CC',
-    };
-  }
-
-  if (t.includes('high output')) {
-    return {
-      bgGradient: 'from-[#4F469C] to-[#2F2969]',
-      textColor: '#FFFFFF',
-      authorColor: '#DDD9FA',
-      accentBorder: 'rgba(255,255,255,0.22)',
-      motif: 'gears',
-      stageBg: 'from-[#F2F1FC] to-[#E6E3FA]',
-      motifStroke: '#4F469C',
-      motifFill: '#ABA4EA',
-    };
-  }
-
-  if (t.includes('lean startup')) {
-    return {
-      bgGradient: 'from-[#0066CC] to-[#004499]',
-      textColor: '#FFFFFF',
-      authorColor: '#D4E8FF',
-      accentBorder: 'rgba(255,255,255,0.22)',
-      motif: 'loop',
-      stageBg: 'from-[#EDF5FF] to-[#DCEBFF]',
-      motifStroke: '#0066CC',
-      motifFill: '#8AC0FA',
-    };
-  }
-
-  if (t.includes('poor charlie') || t.includes('munger')) {
-    return {
-      bgGradient: 'from-[#7A4B2A] to-[#4F2D15]',
-      textColor: '#FFFFFF',
-      authorColor: '#F2DFCF',
-      accentBorder: 'rgba(255,255,255,0.24)',
-      motif: 'lattice',
-      stageBg: 'from-[#F9F3EE] to-[#F1E6DC]',
-      motifStroke: '#7A4B2A',
-      motifFill: '#CFA98E',
-    };
-  }
-
-  if (t.includes('hard thing')) {
-    return {
-      bgGradient: 'from-[#36363A] to-[#1D1D20]',
-      textColor: '#FFFFFF',
-      authorColor: '#D4D4DA',
-      accentBorder: 'rgba(255,255,255,0.22)',
-      motif: 'diagonal',
-      stageBg: 'from-[#F1F1F4] to-[#E5E5EA]',
-      motifStroke: '#36363A',
-      motifFill: '#AEAEB5',
-    };
-  }
-
-  // Fallback palettes harmonized to Apple colors
-  switch (category) {
-    case 'Investing':
-      return {
-        bgGradient: 'from-[#1D5B8C] to-[#10395B]',
-        textColor: '#FFFFFF',
-        authorColor: '#D4E9FA',
-        accentBorder: 'rgba(255,255,255,0.22)',
-        motif: 'coins',
-        stageBg: 'from-[#EEF5FB] to-[#E1EDF7]',
-        motifStroke: '#1D5B8C',
-        motifFill: '#95C1E4',
-      };
-    case 'Finance':
-      return {
-        bgGradient: 'from-[#236B4B] to-[#13422D]',
-        textColor: '#FFFFFF',
-        authorColor: '#D2EFE1',
-        accentBorder: 'rgba(255,255,255,0.22)',
-        motif: 'crest',
-        stageBg: 'from-[#EDF7F2] to-[#DFF0E8]',
-        motifStroke: '#236B4B',
-        motifFill: '#8FC8AE',
-      };
-    case 'Entrepreneurship':
-      return {
-        bgGradient: 'from-[#0A64C4] to-[#064182]',
-        textColor: '#FFFFFF',
-        authorColor: '#D6E9FF',
-        accentBorder: 'rgba(255,255,255,0.22)',
-        motif: 'loop',
-        stageBg: 'from-[#EDF5FF] to-[#DFECFE]',
-        motifStroke: '#0A64C4',
-        motifFill: '#8DBDF2',
-      };
-    case 'Personal Development':
-      return {
-        bgGradient: 'from-[#5E489E] to-[#3B2B6B]',
-        textColor: '#FFFFFF',
-        authorColor: '#E5DDFB',
-        accentBorder: 'rgba(255,255,255,0.22)',
-        motif: 'orbit',
-        stageBg: 'from-[#F3F0FA] to-[#E8E2F7]',
-        motifStroke: '#5E489E',
-        motifFill: '#B3A3E0',
-      };
-    case 'Self-Growth':
-      return {
-        bgGradient: 'from-[#A6424B] to-[#6E262C]',
-        textColor: '#FFFFFF',
-        authorColor: '#FADEE1',
-        accentBorder: 'rgba(255,255,255,0.22)',
-        motif: 'duality',
-        stageBg: 'from-[#FBF0F1] to-[#F5E1E3]',
-        motifStroke: '#A6424B',
-        motifFill: '#DC9BA1',
-      };
-    default:
-      return {
-        bgGradient: 'from-[#3A3A3C] to-[#222224]',
-        textColor: '#FFFFFF',
-        authorColor: '#E5E5EA',
-        accentBorder: 'rgba(255,255,255,0.22)',
-        motif: 'monolith',
-        stageBg: 'from-[#F2F2F7] to-[#E5E5EA]',
-        motifStroke: '#3A3A3C',
-        motifFill: '#AEAEB2',
-      };
-  }
+  // Every custom or additional book deterministically receives a rich, distinct studio palette
+  return DIVERSE_COVER_PALETTES[hashTitleToPaletteIndex(title)];
 }

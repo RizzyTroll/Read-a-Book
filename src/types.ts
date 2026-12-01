@@ -60,3 +60,12 @@ export interface LibraryResponse {
   categories: BookCategory[];
   isCeilingReached: boolean;
 }
+
+export interface PendingBookDownload {
+  tempId: string;
+  title: string;
+  author?: string;
+  progress: number;
+  statusLabel: string;
+}
+

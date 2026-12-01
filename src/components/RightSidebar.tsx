@@ -14,7 +14,7 @@ import {
   LogOut,
   HelpCircle,
 } from 'lucide-react';
-import { Book } from '../types';
+import { Book, PendingBookDownload } from '../types';
 import { ReadStatusMap } from '../utils/readingStorage';
 import { exportLibraryJson } from '../utils/libraryStorage';
 import { PWAInstallButton } from './PWAInstallButton';
@@ -44,6 +44,7 @@ interface RightSidebarProps {
   isAddingBooks: boolean;
   dailyAddedCount: number;
   dailyLimit: number;
+  pendingDownloads?: PendingBookDownload[];
   addBookFeedback: AddBookFeedback | null;
   onDismissAddFeedback?: () => void;
   userProfile: UserProfileData | null;
@@ -67,6 +68,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   isAddingBooks,
   dailyAddedCount,
   dailyLimit,
+  pendingDownloads = [],
   addBookFeedback,
   onDismissAddFeedback,
   userProfile,
@@ -81,7 +83,7 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
   const [specificTitleInput, setSpecificTitleInput] = useState('');
   const [specificAuthorInput, setSpecificAuthorInput] = useState('');
 
-  const remainingToday = Math.max(0, dailyLimit - dailyAddedCount);
+  const remainingToday = Math.max(0, dailyLimit - dailyAddedCount - pendingDownloads.length);
   const isDailyLimitReached = remainingToday <= 0;
 
   useEffect(() => {
@@ -104,19 +106,21 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
 
   const handleQuickAdd = async () => {
     if (isAddingBooks) return;
+    setShowSpecificInput(false);
+    setSpecificTitleInput('');
+    setSpecificAuthorInput('');
     await onAutoAddBooks(bookCountToAdd);
   };
 
   const handleSpecificAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!specificTitleInput.trim() || isAddingBooks) return;
-    await onAutoAddBooks(
-      1,
-      specificTitleInput.trim(),
-      specificAuthorInput.trim() || undefined
-    );
+    const title = specificTitleInput.trim();
+    const author = specificAuthorInput.trim() || undefined;
     setSpecificTitleInput('');
     setSpecificAuthorInput('');
+    setShowSpecificInput(false);
+    await onAutoAddBooks(1, title, author);
   };
 
   if (!isOpen) return null;
@@ -382,6 +386,25 @@ export const RightSidebar: React.FC<RightSidebarProps> = ({
                   </>
                 )}
               </button>
+
+              {pendingDownloads.length > 0 && (
+                <div className="p-2.5 rounded-xl bg-[#F2F2F7] border border-black/[0.06] text-[#3A3A3C] text-[12px] leading-snug flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-2 min-w-0">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[#6E6E73] shrink-0" />
+                    <span className="truncate">
+                      Downloading {pendingDownloads.length}{' '}
+                      {pendingDownloads.length === 1 ? 'book' : 'books'} in Library
+                    </span>
+                  </span>
+                  <span className="font-bold tabular-nums shrink-0 text-[#1D1D1F]">
+                    {Math.round(
+                      pendingDownloads.reduce((sum, p) => sum + p.progress, 0) /
+                        pendingDownloads.length
+                    )}
+                    %
+                  </span>
+                </div>
+              )}
 
               {addBookFeedback && (
                 <div

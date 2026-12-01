@@ -27,6 +27,7 @@ import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { Book, BookCategory } from '../types';
 import { ReadRecord, ReadStatusMap } from './readingStorage';
 import { isBookRicher } from './libraryStorage';
+import { hasProseHyphens, sanitizeBookContent } from './textSanitizer';
 
 export interface UserProfileData {
   uid: string;
@@ -77,7 +78,8 @@ function clampCategory(cat: string | undefined): BookCategory {
   return 'Self-Growth';
 }
 
-function toFirestoreBookDoc(uid: string, book: Book, includeCreatedAt: boolean) {
+function toFirestoreBookDoc(uid: string, rawBook: Book, includeCreatedAt: boolean) {
+  const book = sanitizeBookContent(rawBook);
   const safeId = sanitizeBookId(book.id);
   const sources = (book.sourcesChecked || [])
     .filter((s) => typeof s === 'string' && s.trim().length > 0)
@@ -491,8 +493,9 @@ export async function seedDefaultBooksIfEmpty(uid: string, starterBooks: Book[])
 }
 
 /**
- * Upgrades already-seeded starter books in a user's Firestore library whenever
- * canonical defaultLibrary books gain richer summaries, structure parts, or takeaways.
+ * Upgrades already-seeded starter books and sanitizes any custom user books in a
+ * user's Firestore library whenever canonical defaults gain richer summaries or
+ * hyphen-free updates.
  */
 export async function refreshStarterBooksInFirestore(
   uid: string,
@@ -511,21 +514,34 @@ export async function refreshStarterBooksInFirestore(
   const docsToUpgrade: Array<{ docId: string; starter: Book }> = [];
 
   for (const snapDoc of existingSnap.docs) {
-    const starter = starterById.get(snapDoc.id);
-    if (!starter) continue;
     const data = snapDoc.data();
-    const existingBook: Partial<Book> = {
+    const existingBook: Book = {
       id: data.bookId || snapDoc.id,
-      thesis: data.thesis || '',
+      day: Number(data.day) || 1,
+      date: data.date || '',
+      title: data.title || '',
+      subtitle: data.subtitle || '',
+      author: data.author || '',
+      category: clampCategory(data.category),
+      year: Number(data.year) || 2020,
+      readingTimeMin: Number(data.readingTimeMin) || 8,
       qualificationRationale: data.qualificationRationale || '',
+      thesis: data.thesis || '',
       conflictNote: data.conflictNote || '',
-      strengthWeakness: data.strengthWeakness || '',
+      sourcesChecked: Array.isArray(data.sourcesChecked) ? data.sourcesChecked : [],
       structure: Array.isArray(data.structure) ? data.structure : [],
       keyInsights: Array.isArray(data.keyInsights) ? data.keyInsights : [],
       dailyImplementation: Array.isArray(data.dailyImplementation) ? data.dailyImplementation : [],
+      strengthWeakness: data.strengthWeakness || '',
     };
-    if (isBookRicher(starter, existingBook)) {
-      docsToUpgrade.push({ docId: snapDoc.id, starter });
+
+    const starter = starterById.get(snapDoc.id);
+    if (starter) {
+      if (isBookRicher(starter, existingBook)) {
+        docsToUpgrade.push({ docId: snapDoc.id, starter });
+      }
+    } else if (hasProseHyphens(existingBook)) {
+      docsToUpgrade.push({ docId: snapDoc.id, starter: sanitizeBookContent(existingBook) });
     }
   }
 
@@ -540,6 +556,41 @@ export async function refreshStarterBooksInFirestore(
         batch.update(doc(db, 'users', uid, 'books', docId), mutableFields);
       }
       await batch.commit();
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, colPath);
+  }
+}
+
+export async function updateUserBooksInFirestore(
+  uid: string,
+  books: Book[]
+): Promise<void> {
+  if (!books.length) return;
+  const colPath = `users/${uid}/books`;
+  try {
+    const booksQuery = query(collection(db, 'users', uid, 'books'), where('uid', '==', uid));
+    const existingSnap = await getDocs(booksQuery);
+    const existingIds = new Set(existingSnap.docs.map((d) => d.id));
+
+    for (let i = 0; i < books.length; i += 400) {
+      const chunk = books.slice(i, i + 400);
+      const batch = writeBatch(db);
+      let ops = 0;
+      for (const book of chunk) {
+        const safeId = sanitizeBookId(book.id);
+        if (existingIds.has(safeId)) {
+          const { uid: _u, bookId: _b, ...mutableFields } = toFirestoreBookDoc(uid, book, false);
+          batch.update(doc(db, 'users', uid, 'books', safeId), mutableFields);
+          ops++;
+        } else {
+          batch.set(doc(db, 'users', uid, 'books', safeId), toFirestoreBookDoc(uid, book, true));
+          ops++;
+        }
+      }
+      if (ops > 0) {
+        await batch.commit();
+      }
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, colPath);

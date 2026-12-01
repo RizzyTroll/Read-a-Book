@@ -1,4 +1,5 @@
 import { Book } from '../types';
+import { hasProseHyphens, sanitizeBookContent } from './textSanitizer';
 
 const STORAGE_KEY = 'read_a_book_permanent_library_v1';
 
@@ -65,7 +66,10 @@ export function getBookDetailScore(book: Partial<Book> | null | undefined): numb
     (book.conflictNote?.length || 0) +
     (book.strengthWeakness?.length || 0);
 
+  const cleanProseBonus = hasProseHyphens(book) ? 0 : 25000;
+
   return (
+    cleanProseBonus +
     structure.length * 1000 +
     insights.length * 150 +
     daily.length * 150 +
@@ -80,6 +84,14 @@ export function isBookRicher(candidate: Partial<Book>, current: Partial<Book>): 
   return getBookDetailScore(candidate) > getBookDetailScore(current);
 }
 
+export function needsBookEnrichment(book: Partial<Book> | null | undefined): boolean {
+  if (!book) return false;
+  if (hasProseHyphens(book)) return true;
+  const parts = Array.isArray(book.structure) ? book.structure : [];
+  if (parts.length < 8 || (book.readingTimeMin || 0) < 15) return true;
+  return false;
+}
+
 /**
  * Merges two book collections without duplicate titles or IDs,
  * preserving the richer more detailed version when duplicates exist.
@@ -88,17 +100,18 @@ export function mergeLibraries(
   serverBooks: Book[],
   localBooks: Book[]
 ): { merged: Book[]; newForServer: Book[] } {
-  const merged: Book[] = [...serverBooks];
+  const merged: Book[] = serverBooks.map((b) => (hasProseHyphens(b) ? sanitizeBookContent(b) : b));
   const newForServer: Book[] = [];
 
   const serverByNorm = new Map<string, number>();
-  serverBooks.forEach((b, idx) => {
+  merged.forEach((b, idx) => {
     serverByNorm.set(normalizeTitle(b.title), idx);
   });
-  const existingIds = new Set(serverBooks.map((b) => b.id));
+  const existingIds = new Set(merged.map((b) => b.id));
 
-  for (const localBook of localBooks) {
-    if (!localBook || !localBook.title) continue;
+  for (const rawLocalBook of localBooks) {
+    if (!rawLocalBook || !rawLocalBook.title) continue;
+    const localBook = hasProseHyphens(rawLocalBook) ? sanitizeBookContent(rawLocalBook) : rawLocalBook;
     const norm = normalizeTitle(localBook.title);
     const serverIdx = serverByNorm.get(norm);
 

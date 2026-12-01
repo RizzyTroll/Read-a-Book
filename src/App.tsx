@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
-import { Book } from './types';
+import { Book, PendingBookDownload } from './types';
 import defaultLibraryData from './data/defaultLibrary.json';
 import { Header } from './components/Header';
 import { RightSidebar, LibraryFilter, AddBookFeedback } from './components/RightSidebar';
@@ -20,7 +20,9 @@ import {
   saveStoredLibrary,
   mergeLibraries,
   normalizeTitle,
+  needsBookEnrichment,
 } from './utils/libraryStorage';
+import { sanitizeBookContent } from './utils/textSanitizer';
 import { getSharedBookIdFromUrl, getShortBookShareId } from './utils/formatters';
 import { addBooksOnClientViaFreeApis } from './utils/freeBookApi';
 import {
@@ -51,6 +53,7 @@ import {
   subscribeUserReadProgress,
   syncBooksToFirestore,
   syncReadProgressMapToFirestore,
+  updateUserBooksInFirestore,
   UserProfileData,
 } from './utils/firestoreSync';
 import { Loader2, BookX, CheckCircle, AlertCircle, WifiOff, UserPlus, X } from 'lucide-react';
@@ -130,10 +133,12 @@ export default function App() {
 
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [isAddingBooks, setIsAddingBooks] = useState<boolean>(false);
+  const [pendingDownloads, setPendingDownloads] = useState<PendingBookDownload[]>([]);
   const [toastMessage, setToastMessage] = useState<{ text: string; isError?: boolean } | null>(null);
   const [addBookFeedback, setAddBookFeedback] = useState<AddBookFeedback | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const upgradedCustomIdsRef = useRef<Set<string>>(new Set());
 
   // Firebase Auth & Cloud Sync state
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -379,9 +384,9 @@ export default function App() {
     }
   }, [library]);
 
-  // Filtered books (by search query and sidebar filter)
+  // Filtered books (always order unread books upwards and read books downwards)
   const filteredBooks = useMemo(() => {
-    return library.filter((book) => {
+    const matched = library.filter((book) => {
       const isRead = !!readStatusMap[book.id]?.read;
       if (filterMode === 'completed' && !isRead) return false;
       if (filterMode === 'unread' && isRead) return false;
@@ -395,7 +400,68 @@ export default function App() {
         book.keyInsights.some((i) => i.toLowerCase().includes(q))
       );
     });
+
+    const unread = matched.filter((b) => !readStatusMap[b.id]?.read);
+    const completed = matched.filter((b) => !!readStatusMap[b.id]?.read);
+    return [...unread, ...completed];
   }, [library, readStatusMap, filterMode, searchQuery]);
+
+  // Background upgrade for any previously user-added books needing 15-20 min enrichment or hyphen removal
+  useEffect(() => {
+    const defaultIds = new Set(DEFAULT_BOOKS.map((b) => b.id));
+    const candidatesToUpgrade = library.filter(
+      (b) => !defaultIds.has(b.id) && !upgradedCustomIdsRef.current.has(b.id) && needsBookEnrichment(b)
+    );
+    if (candidatesToUpgrade.length === 0) return;
+
+    candidatesToUpgrade.forEach((b) => upgradedCustomIdsRef.current.add(b.id));
+
+    let cancelled = false;
+    (async () => {
+      try {
+        let upgradedList: Book[] = [];
+        try {
+          const res = await fetch('/api/upgrade-books', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ books: candidatesToUpgrade }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (Array.isArray(data?.upgradedBooks)) {
+              upgradedList = data.upgradedBooks.map((b: Book) => sanitizeBookContent(b));
+            }
+          }
+        } catch {
+          // fallback below ensures hyphens are still removed cleanly offline
+        }
+
+        if (upgradedList.length === 0) {
+          upgradedList = candidatesToUpgrade.map((b) => sanitizeBookContent(b));
+        }
+        if (cancelled || upgradedList.length === 0) return;
+
+        const upgradeById = new Map(upgradedList.map((b) => [b.id, b]));
+        setLibrary((prev) => {
+          const next = prev.map((b) => upgradeById.get(b.id) || b);
+          saveStoredLibrary(next);
+          return next;
+        });
+
+        if (authUser) {
+          void updateUserBooksInFirestore(authUser.uid, upgradedList).catch((err) => {
+            console.error('Failed to sync upgraded books:', err);
+          });
+        }
+      } catch (err) {
+        console.error('Background book enrichment skipped:', err);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [library, authUser]);
 
   const activeBook = useMemo(() => {
     return library.find((b) => b.id === selectedBookId) || filteredBooks[0] || library[0] || null;
@@ -458,10 +524,9 @@ export default function App() {
       setLocalDateKey(currentDateKey);
     }
 
-    const currentUsed = Math.max(
-      dailyAddedCount,
-      getLocalDailyAddedCount(quotaUserKey, currentDateKey)
-    );
+    const currentUsed =
+      Math.max(dailyAddedCount, getLocalDailyAddedCount(quotaUserKey, currentDateKey)) +
+      pendingDownloads.length;
     const remainingToday = Math.max(0, DAILY_BOOK_ADD_LIMIT - currentUsed);
 
     if (remainingToday <= 0) {
@@ -486,8 +551,69 @@ export default function App() {
     }
 
     setIsAddingBooks(true);
-    setToastMessage(null);
     setAddBookFeedback(null);
+
+    const batchId = Date.now();
+    const newPendingItems: PendingBookDownload[] = Array.from({ length: requestedCount }, (_, idx) => ({
+      tempId: `pending-${batchId}-${idx}`,
+      title:
+        specificTitle ||
+        (requestedCount === 1 ? 'Downloading New Book Summary' : `Downloading Book ${idx + 1}`),
+      author: specificAuthor || undefined,
+      progress: 6,
+      statusLabel: 'Downloading summary',
+    }));
+    const pendingIdSet = new Set(newPendingItems.map((p) => p.tempId));
+
+    setPendingDownloads((prev) => [...prev, ...newPendingItems]);
+    setIsSummaryExpanded(false);
+
+    const queuedToast = specificTitle
+      ? `Book added! "${specificTitle}" is downloading in your library.`
+      : `Added ${requestedCount} ${
+          requestedCount === 1 ? 'book' : 'books'
+        }! Scroll down to view the download progress.`;
+    showToast(queuedToast, false, 4500);
+    showInlineAddFeedback({ type: 'success', message: queuedToast }, 5500);
+
+    if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+      setIsSidebarOpen(false);
+    }
+
+    const progressTimer = setInterval(() => {
+      setPendingDownloads((prev) =>
+        prev.map((item) => {
+          if (!pendingIdSet.has(item.tempId) || item.progress >= 93) return item;
+          const step = item.progress < 45 ? 11 : item.progress < 75 ? 7 : 3;
+          const nextPct = Math.min(93, item.progress + step);
+          const statusLabel =
+            nextPct < 35
+              ? 'Finding book sources'
+              : nextPct < 70
+              ? 'Writing deep summary'
+              : 'Adding examples and steps';
+          return { ...item, progress: nextPct, statusLabel };
+        })
+      );
+    }, 320);
+
+    const clearBatchPending = () => {
+      clearInterval(progressTimer);
+      setPendingDownloads((prev) => prev.filter((item) => !pendingIdSet.has(item.tempId)));
+    };
+
+    const finishBatchSmoothly = async () => {
+      clearInterval(progressTimer);
+      setPendingDownloads((prev) =>
+        prev.map((item) =>
+          pendingIdSet.has(item.tempId)
+            ? { ...item, progress: 100, statusLabel: 'Ready!' }
+            : item
+        )
+      );
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      setPendingDownloads((prev) => prev.filter((item) => !pendingIdSet.has(item.tempId)));
+    };
 
     const recordAddedQuota = (addedCount: number, serverTotalToday?: number) => {
       const nextLocal = incrementLocalDailyAddedCount(quotaUserKey, addedCount, currentDateKey);
@@ -506,7 +632,9 @@ export default function App() {
       return Math.max(0, DAILY_BOOK_ADD_LIMIT - nextEffective);
     };
 
-    const applyAddedBooks = (addedBooks: Book[], serverTotalToday?: number) => {
+    const applyAddedBooks = (rawAddedBooks: Book[], serverTotalToday?: number) => {
+      const addedBooks = rawAddedBooks.map((b) => sanitizeBookContent(b));
+
       setLibrary((prev) => {
         const next = [...prev];
         for (const newBook of addedBooks) {
@@ -544,21 +672,26 @@ export default function App() {
       showInlineAddFeedback({ type: 'success', message: confirmMsg }, 7000);
     };
 
+    const minPacingFloor = new Promise<void>((resolve) => setTimeout(resolve, 2200));
+
     try {
       let handledByServer = false;
 
       try {
-        const res = await fetch('/api/auto-add-books', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            count: requestedCount,
-            specificTitle,
-            author: specificAuthor,
-            userId: quotaUserKey,
-            dateKey: currentDateKey,
+        const [res] = await Promise.all([
+          fetch('/api/auto-add-books', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              count: requestedCount,
+              specificTitle,
+              author: specificAuthor,
+              userId: quotaUserKey,
+              dateKey: currentDateKey,
+            }),
           }),
-        });
+          minPacingFloor,
+        ]);
 
         const contentType = res.headers.get('content-type') || '';
         if (contentType.includes('application/json')) {
@@ -566,14 +699,17 @@ export default function App() {
           if (res.ok) {
             handledByServer = true;
             if (data.addedBooks && data.addedBooks.length > 0) {
+              await finishBatchSmoothly();
               applyAddedBooks(data.addedBooks, data.dailyAddedCount);
             } else {
+              clearBatchPending();
               showToast('No new books found to add.', false, 4500);
               showInlineAddFeedback({ type: 'error', message: 'No new books found to add.' }, 5000);
             }
             return;
           }
 
+          clearBatchPending();
           if (res.status === 429 || data.limitReached) {
             if (typeof data.dailyAddedCount === 'number') {
               setLocalDailyAddedCount(quotaUserKey, data.dailyAddedCount, currentDateKey);
@@ -599,6 +735,7 @@ export default function App() {
             return;
           }
         } else if (!res.ok) {
+          clearBatchPending();
           console.error('Unexpected response status when adding books:', res.status);
           showToast(GENERIC_ADD_BOOK_ERROR, true, 5000);
           showInlineAddFeedback({ type: 'error', message: GENERIC_ADD_BOOK_ERROR }, 6000);
@@ -609,13 +746,12 @@ export default function App() {
       }
 
       if (!handledByServer) {
-        const clientResult = await addBooksOnClientViaFreeApis(
-          requestedCount,
-          specificTitle,
-          library,
-          specificAuthor
-        );
+        const [clientResult] = await Promise.all([
+          addBooksOnClientViaFreeApis(requestedCount, specificTitle, library, specificAuthor),
+          minPacingFloor,
+        ]);
         if (clientResult.error) {
+          clearBatchPending();
           const isSafeDuplicate = clientResult.error.includes('already in');
           const safeMsg = isSafeDuplicate ? clientResult.error : GENERIC_ADD_BOOK_ERROR;
           showToast(safeMsg, true, 5000);
@@ -623,6 +759,7 @@ export default function App() {
           return;
         }
         if (clientResult.addedBooks.length > 0) {
+          await finishBatchSmoothly();
           applyAddedBooks(clientResult.addedBooks);
           void fetch('/api/sync-library', {
             method: 'POST',
@@ -630,15 +767,18 @@ export default function App() {
             body: JSON.stringify({ books: clientResult.addedBooks }),
           }).catch(() => {});
         } else {
+          clearBatchPending();
           showToast(GENERIC_ADD_BOOK_ERROR, true, 5000);
           showInlineAddFeedback({ type: 'error', message: GENERIC_ADD_BOOK_ERROR }, 6000);
         }
       }
     } catch (err) {
+      clearBatchPending();
       console.error('Unhandled error while adding book:', err);
       showToast(GENERIC_ADD_BOOK_ERROR, true, 5000);
       showInlineAddFeedback({ type: 'error', message: GENERIC_ADD_BOOK_ERROR }, 6000);
     } finally {
+      clearInterval(progressTimer);
       setIsAddingBooks(false);
     }
   };
@@ -801,11 +941,12 @@ export default function App() {
               <>
                 <GrowthModule readStatusMap={readStatusMap} />
 
-                {filteredBooks.length > 0 ? (
+                {filteredBooks.length > 0 || pendingDownloads.length > 0 ? (
                   <BookGrid
                     books={filteredBooks}
                     totalBooksCount={library.length}
                     readStatusMap={readStatusMap}
+                    pendingDownloads={pendingDownloads}
                     onSelectBookForPreview={handleSelectBookForPreview}
                     onToggleRead={handleToggleRead}
                   />
@@ -861,6 +1002,7 @@ export default function App() {
           isAddingBooks={isAddingBooks}
           dailyAddedCount={dailyAddedCount}
           dailyLimit={DAILY_BOOK_ADD_LIMIT}
+          pendingDownloads={pendingDownloads}
           addBookFeedback={addBookFeedback}
           onDismissAddFeedback={() => setAddBookFeedback(null)}
           userProfile={userProfile}
