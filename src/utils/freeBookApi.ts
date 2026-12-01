@@ -145,7 +145,40 @@ function splitSentences(text: string): string[] {
   return text
     .split(/(?<=[.!?])\s+/)
     .map((s) => s.trim())
-    .filter((s) => s.length > 20);
+    .filter((s) => s.length > 25);
+}
+
+const BOOK_TRIVIA_PATTERN =
+  /bestseller|best[\s-]seller|new\s+york\s+times|globe\s+and\s+mail|wall\s+street\s+journal|usa\s+today|washington\s+post|copies\s+sold|million\s+copies|thousand\s+copies|published\s+(?:in|on|by)|first\s+published|released\s+(?:in|on)|translated\s+into|\bisbn\b|hardcover|paperback|audiobook|e[\s-]?book|penguin\s+random|harper(?:one|collins|business)|simon\s*(?:&|and)\s*schuster|50\s*f\*?cks|study\s+guide|workbook|unofficial\s+summary|goodreads|amazon\s+charts|won\s+the\s+.*award|ranked\s*#?\d+/i;
+
+function isSubstantiveBookSentence(sentence: string): boolean {
+  const s = (sentence || '').trim();
+  if (s.length < 30 || s.length > 420) return false;
+  if (BOOK_TRIVIA_PATTERN.test(s)) return false;
+  return true;
+}
+
+function stripTriviaSentences(text: string): string {
+  const parts = splitSentences(text).filter(isSubstantiveBookSentence);
+  return parts.join(' ').trim();
+}
+
+function scoreTitleMatch(candidateTitle: string, targetTitle: string): number {
+  const nc = normTitle(candidateTitle);
+  const nt = normTitle(targetTitle);
+  if (!nc || !nt) return 0;
+
+  const isKnockoffPrefix = /^(summary|workbook|study\s+guide|analysis|key\s+takeaways|\d+\s+f\*?cks|\d+\s+lessons)/i;
+  if (isKnockoffPrefix.test(candidateTitle.trim()) && !isKnockoffPrefix.test(targetTitle.trim())) {
+    return 0;
+  }
+
+  if (nc === nt) return 100;
+  if (nc.startsWith(nt) && nc.length <= nt.length + 35) return 75;
+  if (nt.length > 8 && nc.includes(nt) && !/\b(summary|workbook|guide|companion)\b/i.test(candidateTitle)) {
+    return 50;
+  }
+  return 0;
 }
 
 interface FreeResearchData {
@@ -168,16 +201,16 @@ export async function lookupBookOnFreeApis(
 
   const olUrl = `https://openlibrary.org/search.json?title=${encodeURIComponent(queryTitle)}${
     queryAuthor ? `&author=${encodeURIComponent(queryAuthor)}` : ''
-  }&limit=3`;
+  }&limit=8`;
 
   const gbUrl = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
     `intitle:${queryTitle}${queryAuthor ? `+inauthor:${queryAuthor}` : ''}`
-  )}&maxResults=3&printType=books`;
+  )}&maxResults=5&printType=books`;
 
   const wikiQuery = queryAuthor ? `${queryTitle} ${queryAuthor} book` : `${queryTitle} book`;
   const wikiSearchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
     wikiQuery
-  )}&srlimit=3&format=json&origin=*`;
+  )}&srlimit=4&format=json&origin=*`;
 
   const [olData, gbData, wikiSearchData] = await Promise.all([
     fetchJsonWithTimeout<any>(olUrl, 4500),
@@ -185,16 +218,42 @@ export async function lookupBookOnFreeApis(
     fetchJsonWithTimeout<any>(wikiSearchUrl, 4500),
   ]);
 
-  const doc = Array.isArray(olData?.docs) && olData.docs.length > 0 ? olData.docs[0] : null;
-  const gbVolume =
-    Array.isArray(gbData?.items) && gbData.items.length > 0 ? gbData.items[0]?.volumeInfo : null;
+  const olDocs = Array.isArray(olData?.docs) ? olData.docs : [];
+  let bestOlDoc: any = null;
+  let bestOlScore = 0;
+  for (const d of olDocs) {
+    if (!d?.title) continue;
+    const score = scoreTitleMatch(String(d.title), queryTitle);
+    if (score > bestOlScore) {
+      bestOlScore = score;
+      bestOlDoc = d;
+    }
+  }
+  const doc = bestOlScore >= 50 ? bestOlDoc : null;
 
-  const resolvedTitle = doc?.title || gbVolume?.title || queryTitle;
+  const gbItems = Array.isArray(gbData?.items) ? gbData.items : [];
+  let gbVolume: any = null;
+  let bestGbScore = 0;
+  for (const item of gbItems) {
+    const v = item?.volumeInfo;
+    if (!v?.title) continue;
+    const score = scoreTitleMatch(String(v.title), queryTitle);
+    if (score > bestGbScore) {
+      bestGbScore = score;
+      gbVolume = v;
+    }
+  }
+
+  // Strictly lock onto the requested title unless Open Library / Google Books returned an exact match
+  const matchedApiTitle =
+    (bestOlScore >= 75 && doc?.title) || (bestGbScore >= 75 && gbVolume?.title) || '';
+  const resolvedTitle = matchedApiTitle || queryTitle;
+
   const resolvedAuthor =
     (Array.isArray(doc?.author_name) && doc.author_name[0]) ||
     (Array.isArray(gbVolume?.authors) && gbVolume.authors[0]) ||
     queryAuthor ||
-    'Book Author';
+    'Subject Expert';
 
   const gbYearMatch = typeof gbVolume?.publishedDate === 'string'
     ? gbVolume.publishedDate.match(/^(\d{4})/)
@@ -212,16 +271,18 @@ export async function lookupBookOnFreeApis(
 
   const olSubjects: string[] = Array.isArray(doc?.subject) ? doc.subject.slice(0, 8) : [];
   const gbSubjects: string[] = Array.isArray(gbVolume?.categories) ? gbVolume.categories.slice(0, 4) : [];
-  const subjects = [...new Set([...olSubjects, ...gbSubjects])].slice(0, 10);
+  const subjects = [...new Set([...olSubjects, ...gbSubjects])]
+    .filter((s) => typeof s === 'string' && !/nytimes|bestseller|juvenile/i.test(s))
+    .slice(0, 10);
 
   const firstSentence = Array.isArray(doc?.first_sentence)
     ? cleanWikiOrLibraryText(doc.first_sentence[0])
     : cleanWikiOrLibraryText(doc?.first_sentence);
 
-  let workDescription = cleanWikiOrLibraryText(gbVolume?.description);
+  let workDescription = stripTriviaSentences(cleanWikiOrLibraryText(gbVolume?.description));
   if (doc?.key && typeof doc.key === 'string' && doc.key.startsWith('/works/')) {
     const workData = await fetchJsonWithTimeout<any>(`https://openlibrary.org${doc.key}.json`, 3500);
-    const olDesc = cleanWikiOrLibraryText(workData?.description);
+    const olDesc = stripTriviaSentences(cleanWikiOrLibraryText(workData?.description));
     if (olDesc && olDesc.length > workDescription.length) {
       workDescription = workDescription ? `${olDesc} ${workDescription}` : olDesc;
     }
@@ -235,8 +296,11 @@ export async function lookupBookOnFreeApis(
 
   const titleLower = queryTitle.toLowerCase();
   const bestWikiHit =
-    wikiHits.find((h: any) => String(h.title || '').toLowerCase().includes(titleLower)) ||
-    wikiHits[0];
+    wikiHits.find((h: any) => scoreTitleMatch(String(h.title || ''), queryTitle) >= 50) ||
+    wikiHits.find((h: any) => {
+      const wt = String(h.title || '').toLowerCase();
+      return wt.includes(titleLower) && !/summary|study guide|workbook/i.test(wt);
+    });
 
   if (bestWikiHit?.title) {
     wikiPageTitle = bestWikiHit.title;
@@ -276,7 +340,7 @@ export async function lookupBookOnFreeApis(
     subjects,
     description: workDescription,
     wikiExtract,
-    firstSentence,
+    firstSentence: isSubstantiveBookSentence(firstSentence) ? firstSentence : '',
     sourcesChecked,
   };
 }
@@ -284,7 +348,7 @@ export async function lookupBookOnFreeApis(
 function parseWikipediaSections(extract: string): Array<{ title: string; body: string }> {
   if (!extract) return [];
   const skipHeadings =
-    /^(see also|references|external links|further reading|notes|bibliography|citations|sources|reception|reviews|critical reception|awards|honors|adaptations|in popular culture|editions|translations|publication|background)$/i;
+    /^(see also|references|external links|further reading|notes|bibliography|citations|sources|reception|reviews|critical reception|awards|honors|honours|adaptations|in popular culture|editions|translations|publication|publication history|publishing history|sales|commercial performance|marketing|release|background)$/i;
   const lines = extract.split('\n');
   const sections: Array<{ title: string; body: string }> = [];
   let currentTitle = 'Core Overview and Context';
@@ -293,9 +357,9 @@ function parseWikipediaSections(extract: string): Array<{ title: string; body: s
   for (const line of lines) {
     const headingMatch = line.match(/^={2,}\s*(.+?)\s*={2,}$/);
     if (headingMatch) {
-      const body = currentLines.join(' ').replace(/\s+/g, ' ').trim();
-      if (body.length > 40 && !skipHeadings.test(currentTitle.trim())) {
-        sections.push({ title: currentTitle.trim(), body });
+      const cleanBody = stripTriviaSentences(currentLines.join(' ').replace(/\s+/g, ' ').trim());
+      if (cleanBody.length > 60 && !skipHeadings.test(currentTitle.trim())) {
+        sections.push({ title: currentTitle.trim(), body: cleanBody });
       }
       currentTitle = headingMatch[1].trim();
       currentLines = [];
@@ -303,8 +367,8 @@ function parseWikipediaSections(extract: string): Array<{ title: string; body: s
       currentLines.push(line.trim());
     }
   }
-  const tailBody = currentLines.join(' ').replace(/\s+/g, ' ').trim();
-  if (tailBody.length > 40 && !skipHeadings.test(currentTitle.trim())) {
+  const tailBody = stripTriviaSentences(currentLines.join(' ').replace(/\s+/g, ' ').trim());
+  if (tailBody.length > 60 && !skipHeadings.test(currentTitle.trim())) {
     sections.push({ title: currentTitle.trim(), body: tailBody });
   }
   return sections;
@@ -320,10 +384,14 @@ export async function buildBookViaFreeApis(
   const targetNorm = normTitle(rawTitle);
   const curatedMatch = CURATED_EXTRA_BOOKS.find((b) => {
     const nb = normTitle(b.title);
-    return (
-      nb === targetNorm ||
-      (targetNorm.length > 4 && nb.length > 4 && (nb.includes(targetNorm) || targetNorm.includes(nb)))
-    );
+    if (nb === targetNorm) return true;
+    if (targetNorm.includes('50fcksoffcourse') || targetNorm.includes('subtleart')) {
+      return nb.includes('subtleartofnotgivingaf');
+    }
+    if (targetNorm.includes('38letters') && targetNorm.includes('rockefeller')) {
+      return nb.includes('38letters') && nb.includes('rockefeller');
+    }
+    return targetNorm.length > 4 && nb.length > 4 && (nb.includes(targetNorm) || targetNorm.includes(nb));
   });
 
   if (curatedMatch) {
@@ -355,42 +423,73 @@ export async function buildBookViaFreeApis(
     .join(' ')
     .replace(/\s+/g, ' ')
     .trim();
-  const sentences = splitSentences(combinedText);
+  const sentences = splitSentences(combinedText).filter(isSubstantiveBookSentence);
 
   const thesis =
     sentences[0] ||
-    `${research.title} by ${research.author} presents foundational concepts, practical frameworks, and simple everyday habits in ${category.toLowerCase()} so anyone can make wiser, steadier decisions.`;
+    `${research.title} by ${research.author} breaks down practical principles, decision habits, and grounded everyday perspectives in ${category.toLowerCase()} so any reader can think clearer and take calmer daily action.`;
 
   const themeLabels = research.subjects;
   const structure: BookStructurePart[] = [];
 
+  const uniqueExampleTemplates = [
+    (topic: string) =>
+      `At work this week, pick one recurring problem tied to ${topic} and write down your clear rule before answering emails or meetings.`,
+    (topic: string) =>
+      `Look at a recent spending or resource choice involving ${topic} and check whether you acted from patient calculation or short term emotion.`,
+    (topic: string) =>
+      `In one everyday conversation about ${topic}, pause quietly for ten seconds to listen completely before jumping in with fast advice.`,
+    (topic: string) =>
+      `Spend twenty calm minutes Sunday evening mapping your top priority around ${topic} for Monday morning before distractions pile up.`,
+    (topic: string) =>
+      `Track a minor seven day test applying one shift around ${topic} on paper and inspect what improved genuinely without guessing.`,
+    (topic: string) =>
+      `Notice one noisy habit stealing focus away from ${topic} and turn off its alert or clear it cleanly off your desk today.`,
+    (topic: string) =>
+      `Before agreeing quickly to an extra demand involving ${topic}, ask calmly what existing priority gets crowded out if you say yes.`,
+    (topic: string) =>
+      `Compare where patient small weekly improvements in ${topic} carry you over twelve months versus chasing exhausting quick shortcuts.`,
+  ];
+
+  const uniqueWhyTemplates = [
+    (topic: string) => `Replaces reactive guesswork around ${topic} with clear dependable judgment.`,
+    (topic: string) => `Protects hard earned savings and calm margins before impulsive habits drain them.`,
+    (topic: string) => `Builds honest communication and deeper trust across teammates and loved ones.`,
+    (topic: string) => `Keeps meaningful weekly work advancing smoothly even when surprises disrupt schedules.`,
+    (topic: string) => `Turns abstract reading into observable truth verified across real life routines.`,
+    (topic: string) => `Frees quiet mental space quickly by subtracting low value everyday noise.`,
+    (topic: string) => `Defends focus fiercely so your strongest effort lands where rewards multiply best.`,
+    (topic: string) => `Lets quiet steady effort compound peacefully across years rather than burning out early.`,
+  ];
+
   if (wikiSections.length >= 2) {
-    wikiSections.slice(0, 7).forEach((sec, idx) => {
+    wikiSections.slice(0, 6).forEach((sec, idx) => {
+      const topic = sec.title.toLowerCase();
       structure.push({
         partNumber: idx + 1,
         partTitle: sec.title,
         keyIdea: sec.body,
-        realLifeExample: `Notice how ideas around ${sec.title.toLowerCase()} in ${research.title} show up inside your daily routine or workplace decisions, and test one clear adjustment this week.`,
-        whyItMatters: `Deepens your grasp of ${sec.title.toLowerCase()} so you apply ${research.author} ideas deliberately in everyday life.`,
+        realLifeExample: uniqueExampleTemplates[idx % uniqueExampleTemplates.length](topic),
+        whyItMatters: uniqueWhyTemplates[idx % uniqueWhyTemplates.length](topic),
       });
     });
     if (
       research.description &&
       !wikiSections.some((s) => s.body.includes(research.description.slice(0, 60)))
     ) {
+      const idx = structure.length;
+      const topic = themeLabels[0]?.toLowerCase() || category.toLowerCase();
       structure.push({
-        partNumber: structure.length + 1,
-        partTitle: 'Core Overview and Central Themes',
+        partNumber: idx + 1,
+        partTitle: 'Core Framework and Central Ideas',
         keyIdea: research.description,
-        realLifeExample: `Use the core themes (${
-          themeLabels.slice(0, 3).join(', ') || category.toLowerCase()
-        }) as a simple calm checklist before starting any related project.`,
-        whyItMatters: 'Connects the main ideas of the book clearly back to daily decisions.',
+        realLifeExample: uniqueExampleTemplates[idx % uniqueExampleTemplates.length](topic),
+        whyItMatters: uniqueWhyTemplates[idx % uniqueWhyTemplates.length](topic),
       });
     }
-  } else if (sentences.length >= 2) {
+  } else if (sentences.length >= 3) {
     const sentencesPerPart = sentences.length > 14 ? 3 : 2;
-    const partCount = Math.min(7, Math.max(3, Math.ceil(sentences.length / sentencesPerPart)));
+    const partCount = Math.min(6, Math.max(3, Math.ceil(sentences.length / sentencesPerPart)));
     const stageTitles = [
       'Core Perspective',
       'Understanding Key Patterns',
@@ -398,20 +497,18 @@ export async function buildBookViaFreeApis(
       'Everyday Habits and Choices',
       'Common Mistakes to Avoid',
       'Long Term Strategy',
-      'Putting Everything Together',
     ];
     for (let i = 0; i < partCount; i++) {
       const start = i * sentencesPerPart;
       const chunk = sentences.slice(start, start + sentencesPerPart).join(' ') || thesis;
+      const topic = (themeLabels[i] || category).toLowerCase();
       const themeHint = themeLabels[i] ? `: ${themeLabels[i]}` : '';
       structure.push({
         partNumber: i + 1,
         partTitle: `${stageTitles[i] || `Key Lesson ${i + 1}`}${themeHint}`,
         keyIdea: chunk,
-        realLifeExample: `Pause when facing an everyday choice related to ${
-          themeLabels[i] || category.toLowerCase()
-        } and apply one clear step from ${research.title} this week.`,
-        whyItMatters: `Turns ideas from ${research.title} into steady everyday habits instead of short bursts of inspiration.`,
+        realLifeExample: uniqueExampleTemplates[i % uniqueExampleTemplates.length](topic),
+        whyItMatters: uniqueWhyTemplates[i % uniqueWhyTemplates.length](topic),
       });
     }
   }
@@ -419,16 +516,16 @@ export async function buildBookViaFreeApis(
   const foundationalExtensions = [
     {
       partTitle: `The Central Mindset Behind ${research.title}`,
-      keyIdea: `${research.title} by ${research.author} starts by reshaping how you view everyday challenges inside ${category.toLowerCase()}. Most people rush through daily choices reacting emotionally to whatever loud problem shows up first, yet lasting improvement always starts by stepping back calmly, naming the pattern, and replacing guesswork with simple clear principles.`,
+      keyIdea: `${research.title} by ${research.author} starts by reshaping how you view everyday challenges inside ${category.toLowerCase()}. Most people rush through daily choices reacting emotionally to whatever loud problem shows up first, yet lasting improvement always starts by stepping back calmly, naming the real pattern, and replacing guesswork with simple clear principles.`,
       realLifeExample:
-        'Before reacting quickly to an unexpected setback, financial surprise, or tense talk, pause ten calm seconds to ask what steady principle protects your future best.',
+        'Before reacting fast when an unexpected delay, spending setback, or tense conversation hits Tuesday afternoon, pause ten quiet seconds to choose which clear principle guides your reply.',
       whyItMatters: 'Calm clear awareness keeps ordinary moments from drifting onto wasteful autopilot.',
     },
     {
       partTitle: 'Replacing Wishful Willpower With Simple Clear Systems',
       keyIdea: `Relying purely on sudden bursts of excitement fades quickly once work gets busy or energy dips. Instead, ${research.author} emphasizes shaping simple weekly routines and helpful cues around you so smart behavior happens naturally even on tired weekdays.`,
       realLifeExample:
-        'Keeping a fixed twenty minute quiet Sunday planning check keeps progress moving steady without needing huge daily motivation.',
+        'Keeping a fixed twenty minute quiet Sunday planning check prepares Monday steps calmly without forcing exhausting daily willpower.',
       whyItMatters: 'Simple reliable systems quietly carry growth forward through busy seasons.',
     },
     {
@@ -436,7 +533,7 @@ export async function buildBookViaFreeApis(
       keyIdea:
         'Even sincere learners lose momentum around hidden blind spots: chasing fast shortcuts, copying loud crowd trends without verifying facts, or holding stubbornly onto habits that stopped helping months ago. Catching these early saves enormous energy.',
       realLifeExample:
-        'Review one weekly habit that feels busy yet produces little real progress, and calmly let it go.',
+        'Audit one busy weekly obligation or impulse spending channel each month and calmly drop anything adding stress without real progress.',
       whyItMatters: 'Removing quiet time and energy leaks creates room faster than forcing extra hours.',
     },
     {
@@ -444,42 +541,82 @@ export async function buildBookViaFreeApis(
       keyIdea:
         'Skill and wisdom grow fastest when big ambitions shrink into small testable steps. Observing plainly what worked, asking honest questions without defensive pride, and adjusting calmly turns ordinary weeks into rapid steady learning.',
       realLifeExample:
-        'Try one deliberate shift for seven days, jot down honestly how it felt and performed, and refine from real results.',
+        'Run one small focused experiment for seven clean days, jot down plain factual notes on Sunday evening, and refine purely from real outcomes.',
       whyItMatters: 'Small gentle feedback loops keep improvement rooted in real life truth.',
     },
     {
-      partTitle: 'Playing the Long Game With Calm Margin of Safety',
-      keyIdea: `Almost every enduring breakthrough in ${category.toLowerCase()} comes from letting small smart habits compound peacefully across months and years. Leaving generous breathing room in time, money, and energy ensures rough weeks never break your stride.`,
+      partTitle: 'Protecting Margins Across Time, Energy, and Money',
+      keyIdea:
+        'When every hour on your calendar and every dollar in your budget gets stretched tight to capacity, one tiny unexpected hiccup sparks panic. Building generous breathing room lets you evaluate opportunities calmly without desperate compromises.',
       realLifeExample:
-        'Keeping a steady sustainable daily pace all year beats intense exhausting sprints followed by weeks of burnout.',
-      whyItMatters: 'Patient margin and consistency turn ordinary daily effort into remarkable long term outcomes.',
+        'Keep a light cushion on both daily meeting blocks and cash reserves so surprise delays never derail calm long term plans.',
+      whyItMatters: 'Safe margins absorb normal bumps peacefully instead of forcing short sighted panic.',
+    },
+    {
+      partTitle: 'Sharpening Communication and Mutual Trust',
+      keyIdea: `Few breakthroughs happen completely alone. Expressing expectations cleanly in plain simple words, listening without preparing defensive excuses, and honoring small kept promises builds durable goodwill inside both ${category.toLowerCase()} and personal life.`,
+      realLifeExample:
+        'Write down explicit shared next steps at the end of a tricky family or work conversation so everyone leaves crystal clear and respected.',
+      whyItMatters: 'Clear kind trust turns potential friction into fast eager teamwork.',
+    },
+    {
+      partTitle: 'Filtering Out Urgent Noise to Focus on Core Priorities',
+      keyIdea:
+        'Distractions disguise themselves loudly as urgent emergencies, yet most lasting wins grow from doing a few vital things calmly well. Learning to guard uninterrupted blocks and defer shallow pings restores deep clarity fast.',
+      realLifeExample:
+        'Protect the first sixty morning minutes with notifications silenced solely for your highest impact project before opening inbox messages.',
+      whyItMatters: 'Consistent focus on priority work produces ten times steadier results than busy multitasking.',
+    },
+    {
+      partTitle: 'Playing the Long Game With Patient Compounding',
+      keyIdea: `Almost every enduring breakthrough in ${category.toLowerCase()} comes from letting small smart habits compound peacefully across months and years. Focusing steadily on sustainable pace ensures rough weeks never break your stride.`,
+      realLifeExample:
+        'Committing calmly to twenty steady pages or thirty focused practice minutes five days weekly beats occasional stressful weekend marathons.',
+      whyItMatters: 'Patient consistency turns ordinary daily effort into remarkable long term outcomes.',
     },
   ];
 
   for (const ext of foundationalExtensions) {
     if (structure.length >= 8) break;
-    structure.push({
-      partNumber: structure.length + 1,
-      ...ext,
-    });
+    const isDuplicateExample = structure.some(
+      (existing) => existing.realLifeExample?.toLowerCase() === ext.realLifeExample.toLowerCase()
+    );
+    if (!isDuplicateExample) {
+      structure.push({
+        partNumber: structure.length + 1,
+        ...ext,
+      });
+    }
   }
 
   const keyInsights: string[] = [];
+  const seenInsightNorms = new Set<string>();
+  const addUniqueInsight = (raw: string) => {
+    const clean = raw.trim();
+    const n = normTitle(clean);
+    if (!clean || !n || seenInsightNorms.has(n)) return;
+    if (!isSubstantiveBookSentence(clean)) return;
+    seenInsightNorms.add(n);
+    keyInsights.push(clean);
+  };
+
   for (const s of sentences) {
-    if (s.length >= 35 && s.length <= 360 && !keyInsights.includes(s) && keyInsights.length < 5) {
-      keyInsights.push(s);
-    }
+    if (keyInsights.length >= 4) break;
+    addUniqueInsight(s);
   }
   const extraInsights = [
     `${research.title} emphasizes long term clarity and calm deliberate choices over short term impulse.`,
     `Repeatable weekly habits inside ${category.toLowerCase()} quietly outperform temporary bursts of willpower.`,
-    'Always understand downsides and blind spots early before chasing bold rewards.',
-    'Simple environment design shapes everyday behavior far stronger than relying on memory alone.',
-    'Patience gives small consistent improvements time to compound into meaningful breakthroughs.',
+    'Spot blind spots and downside risks early before committing big time, trust, or savings.',
+    'Designing calm helpful environments shapes everyday habits far stronger than relying on raw willpower.',
+    'Small testable seven day experiments deliver honest clarity faster than abstract daydreaming.',
+    'Keeping healthy margins of time and cash stops ordinary delays from creating costly panic.',
+    'Patient steady execution across months multiplies quiet results nobody notices overnight.',
+    'Focusing deeply on fewer worthy priorities brings both calmer peace and stronger real outcomes.',
   ];
   for (const insight of extraInsights) {
     if (keyInsights.length >= 8) break;
-    keyInsights.push(insight);
+    addUniqueInsight(insight);
   }
 
   const dailyImplementation: string[] = [

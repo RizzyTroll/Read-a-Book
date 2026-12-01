@@ -26,7 +26,12 @@ import {
 import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { Book, BookCategory } from '../types';
 import { ReadRecord, ReadStatusMap } from './readingStorage';
-import { isBookRicher } from './libraryStorage';
+import {
+  findCanonicalBookMatch,
+  isBookRicher,
+  isCorruptedBookAlias,
+  needsBookEnrichment,
+} from './libraryStorage';
 import { hasProseHyphens, sanitizeBookContent } from './textSanitizer';
 
 export interface UserProfileData {
@@ -493,13 +498,13 @@ export async function seedDefaultBooksIfEmpty(uid: string, starterBooks: Book[])
 }
 
 /**
- * Upgrades already-seeded starter books and sanitizes any custom user books in a
- * user's Firestore library whenever canonical defaults gain richer summaries or
- * hyphen-free updates.
+ * Upgrades already-seeded starter books, upgrades outdated curated books, and
+ * repairs any corrupted/knockoff entries in a user's Firestore library.
  */
 export async function refreshStarterBooksInFirestore(
   uid: string,
-  starterBooks: Book[]
+  starterBooks: Book[],
+  curatedBooks: Book[] = []
 ): Promise<void> {
   const colPath = `users/${uid}/books`;
   let existingSnap;
@@ -510,8 +515,11 @@ export async function refreshStarterBooksInFirestore(
     handleFirestoreError(err, OperationType.LIST, colPath);
   }
 
-  const starterById = new Map(starterBooks.map((b) => [sanitizeBookId(b.id), b]));
-  const docsToUpgrade: Array<{ docId: string; starter: Book }> = [];
+  const allCanonical: Book[] = [...starterBooks, ...curatedBooks];
+  const existingDocIds = new Set(existingSnap.docs.map((d) => d.id));
+  const docsToUpdate: Array<{ docId: string; replacement: Book }> = [];
+  const docsToCreate: Array<{ docId: string; book: Book }> = [];
+  const corruptedDocIdsToDelete: Array<{ oldDocId: string; replacementId: string }> = [];
 
   for (const snapDoc of existingSnap.docs) {
     const data = snapDoc.data();
@@ -535,27 +543,97 @@ export async function refreshStarterBooksInFirestore(
       strengthWeakness: data.strengthWeakness || '',
     };
 
-    const starter = starterById.get(snapDoc.id);
-    if (starter) {
-      if (isBookRicher(starter, existingBook)) {
-        docsToUpgrade.push({ docId: snapDoc.id, starter });
+    const canonical = findCanonicalBookMatch(existingBook, allCanonical);
+    const alias = isCorruptedBookAlias(existingBook);
+
+    if (canonical && alias === 'subtle-art') {
+      const targetId = sanitizeBookId(canonical.id || 'the-subtle-art-of-not-giving-a-f-ck');
+      const repairedBook: Book = sanitizeBookContent({
+        ...canonical,
+        id: targetId,
+        day: existingBook.day,
+        date: existingBook.date || new Date().toISOString().split('T')[0],
+      });
+      if (snapDoc.id !== targetId) {
+        corruptedDocIdsToDelete.push({ oldDocId: snapDoc.id, replacementId: targetId });
+        if (!existingDocIds.has(targetId)) {
+          docsToCreate.push({ docId: targetId, book: repairedBook });
+          existingDocIds.add(targetId);
+        } else {
+          docsToUpdate.push({ docId: targetId, replacement: repairedBook });
+        }
+      } else {
+        docsToUpdate.push({ docId: snapDoc.id, replacement: repairedBook });
+      }
+      continue;
+    }
+
+    if (canonical) {
+      if (needsBookEnrichment(existingBook) || isBookRicher(canonical, existingBook)) {
+        const replacement: Book = sanitizeBookContent({
+          ...canonical,
+          id: existingBook.id,
+          day: existingBook.day,
+          date: existingBook.date || canonical.date || new Date().toISOString().split('T')[0],
+        });
+        docsToUpdate.push({ docId: snapDoc.id, replacement });
       }
     } else if (hasProseHyphens(existingBook)) {
-      docsToUpgrade.push({ docId: snapDoc.id, starter: sanitizeBookContent(existingBook) });
+      docsToUpdate.push({ docId: snapDoc.id, replacement: sanitizeBookContent(existingBook) });
     }
   }
 
-  if (docsToUpgrade.length === 0) return;
+  if (
+    docsToUpdate.length === 0 &&
+    docsToCreate.length === 0 &&
+    corruptedDocIdsToDelete.length === 0
+  ) {
+    return;
+  }
 
   try {
-    for (let i = 0; i < docsToUpgrade.length; i += 400) {
-      const chunk = docsToUpgrade.slice(i, i + 400);
-      const batch = writeBatch(db);
-      for (const { docId, starter } of chunk) {
-        const { uid: _u, bookId: _b, ...mutableFields } = toFirestoreBookDoc(uid, starter, false);
-        batch.update(doc(db, 'users', uid, 'books', docId), mutableFields);
-      }
+    const batch = writeBatch(db);
+    let opCount = 0;
+
+    for (const { docId, replacement } of docsToUpdate) {
+      const { uid: _u, bookId: _b, ...mutableFields } = toFirestoreBookDoc(uid, replacement, false);
+      batch.update(doc(db, 'users', uid, 'books', docId), mutableFields);
+      opCount++;
+      if (opCount >= 400) break;
+    }
+
+    for (const { docId, book } of docsToCreate) {
+      if (opCount >= 400) break;
+      batch.set(doc(db, 'users', uid, 'books', docId), toFirestoreBookDoc(uid, book, true));
+      opCount++;
+    }
+
+    for (const { oldDocId } of corruptedDocIdsToDelete) {
+      if (opCount >= 400) break;
+      batch.delete(doc(db, 'users', uid, 'books', oldDocId));
+      opCount++;
+    }
+
+    if (opCount > 0) {
       await batch.commit();
+    }
+
+    // Migrate readProgress if user had marked the corrupted doc read
+    for (const { oldDocId, replacementId } of corruptedDocIdsToDelete) {
+      const oldProgressRef = doc(db, 'users', uid, 'readProgress', oldDocId);
+      const oldSnap = await getDoc(oldProgressRef).catch(() => null);
+      if (oldSnap && oldSnap.exists() && oldSnap.data()?.read) {
+        const oldData = oldSnap.data();
+        await setDoc(doc(db, 'users', uid, 'readProgress', replacementId), {
+          uid,
+          bookId: replacementId,
+          read: true,
+          readAt: clampStr(oldData.readAt, 64, new Date().toISOString()),
+          category: clampCategory(oldData.category),
+          updatedAt: serverTimestamp(),
+        }).catch(() => {});
+        await deleteDoc(oldProgressRef).catch(() => {});
+      }
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, colPath);

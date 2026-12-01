@@ -146,24 +146,56 @@ function incrementDailyQuotaServer(userKey: string, dateKey: string, delta: numb
 // GET /api/library
 app.get('/api/library', (_req, res) => {
   const rawLibrary = readLibrary();
-  const starterById = new Map((defaultStarterBooks as any[]).map((b) => [b.id, b]));
+  const canonicalPool = [...(defaultStarterBooks as any[]), ...(curatedExtraBooks as any[])];
   let updated = false;
+  const seenCanonIds = new Set<string>();
+  const library: any[] = [];
 
-  const library = (Array.isArray(rawLibrary) ? rawLibrary : []).map((b: any) => {
-    const starter = starterById.get(b?.id);
-    if (starter) {
-      if (hasProseHyphens(b) || (b.structure?.length || 0) < (starter.structure?.length || 0) || (b.readingTimeMin || 0) < (starter.readingTimeMin || 0)) {
+  for (const b of Array.isArray(rawLibrary) ? rawLibrary : []) {
+    if (!b || !b.title) continue;
+    const canonical = findCanonicalBookMatchServer(b, canonicalPool);
+    if (canonical) {
+      const canonicalSlug = canonical.id || makeUniqueBookId(canonical.title, []);
+      const targetId = isCorruptedBookAliasServer(b) === 'subtle-art' ? canonicalSlug : (b.id || canonicalSlug);
+      if (seenCanonIds.has(canonicalSlug)) {
         updated = true;
-        return starter;
+        continue;
       }
-      return b;
+      seenCanonIds.add(canonicalSlug);
+
+      if (
+        isCorruptedBookAliasServer(b) === 'subtle-art' ||
+        needsBookEnrichmentServer(b) ||
+        (b.structure?.length || 0) < (canonical.structure?.length || 0) ||
+        (b.readingTimeMin || 0) < (canonical.readingTimeMin || 0)
+      ) {
+        updated = true;
+        library.push(
+          sanitizeBookContent({
+            ...canonical,
+            id: targetId,
+            day: b.day || canonical.day,
+            date: b.date || canonical.date,
+          })
+        );
+        continue;
+      }
+      library.push(b);
+      continue;
     }
-    if (hasProseHyphens(b)) {
+
+    if (hasProseHyphens(b) || BOOK_TRIVIA_PATTERN_SERVER.test(JSON.stringify(b.keyInsights || []))) {
       updated = true;
-      return sanitizeBookContent(b);
+      const cleaned = sanitizeBookContent(b);
+      if (Array.isArray(cleaned.keyInsights)) {
+        const filtered = cleaned.keyInsights.filter((ins: string) => isSubstantiveBookSentenceServer(ins));
+        if (filtered.length >= 4) cleaned.keyInsights = filtered;
+      }
+      library.push(cleaned);
+      continue;
     }
-    return b;
-  });
+    library.push(b);
+  }
 
   if (updated) {
     writeLibrary(library);
@@ -189,11 +221,17 @@ app.post('/api/sync-library', (req, res) => {
     const library = readLibrary();
     let newlySavedCount = 0;
 
-    for (const incoming of books) {
-      if (!incoming || !incoming.title) continue;
-      const normInc = incoming.title.toLowerCase().replace(/[^a-z0-9]/g, '');
+    const canonicalPool = [...(defaultStarterBooks as any[]), ...(curatedExtraBooks as any[])];
+    for (const rawIncoming of books) {
+      if (!rawIncoming || !rawIncoming.title) continue;
+      if (isCorruptedBookAliasServer(rawIncoming) === 'subtle-art') continue;
+      const canonical = findCanonicalBookMatchServer(rawIncoming, canonicalPool);
+      const incoming = canonical && needsBookEnrichmentServer(rawIncoming)
+        ? sanitizeBookContent({ ...canonical, id: rawIncoming.id || canonical.id, day: rawIncoming.day || canonical.day, date: rawIncoming.date || canonical.date })
+        : sanitizeBookContent(rawIncoming);
+      const normInc = normalizeBookTitle(incoming.title);
       const exists = library.some((b: any) => {
-        const normB = b.title.toLowerCase().replace(/[^a-z0-9]/g, '');
+        const normB = normalizeBookTitle(b.title);
         return normB === normInc || (normInc.length > 5 && (normB.includes(normInc) || normInc.includes(normB)));
       });
 
@@ -241,6 +279,111 @@ app.get('/api/candidates', (_req, res) => {
 
 function normalizeBookTitle(str: string): string {
   return (str || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+const BOOK_TRIVIA_PATTERN_SERVER =
+  /bestseller|best[\s-]seller|new\s+york\s+times|globe\s+and\s+mail|wall\s+street\s+journal|usa\s+today|washington\s+post|copies\s+sold|million\s+copies|thousand\s+copies|published\s+(?:in|on|by)|first\s+published|released\s+(?:in|on)|translated\s+into|\bisbn\b|hardcover|paperback|audiobook|e[\s-]?book|penguin\s+random|harper(?:one|collins|business)|simon\s*(?:&|and)\s*schuster|50\s*f\*?cks|study\s+guide|workbook|unofficial\s+summary|goodreads|amazon\s+charts|won\s+the\s+.*award|ranked\s*#?\d+|is\s+a\s+\d{4}\s+non-fiction\s+book\s+by/i;
+
+function isSubstantiveBookSentenceServer(sentence: string): boolean {
+  const s = (sentence || '').trim();
+  if (s.length < 30 || s.length > 420) return false;
+  if (BOOK_TRIVIA_PATTERN_SERVER.test(s)) return false;
+  return true;
+}
+
+function stripTriviaSentencesServer(text: string): string {
+  return splitSentencesServer(text).filter(isSubstantiveBookSentenceServer).join(' ').trim();
+}
+
+function scoreTitleMatchServer(candidateTitle: string, targetTitle: string): number {
+  const nc = normalizeBookTitle(candidateTitle);
+  const nt = normalizeBookTitle(targetTitle);
+  if (!nc || !nt) return 0;
+
+  const isKnockoffPrefix = /^(summary|workbook|study\s+guide|analysis|key\s+takeaways|\d+\s+f\*?cks|\d+\s+lessons)/i;
+  if (isKnockoffPrefix.test(candidateTitle.trim()) && !isKnockoffPrefix.test(targetTitle.trim())) {
+    return 0;
+  }
+
+  if (nc === nt) return 100;
+  if (nc.startsWith(nt) && nc.length <= nt.length + 35) return 75;
+  if (nt.length > 8 && nc.includes(nt) && !/\b(summary|workbook|guide|companion)\b/i.test(candidateTitle)) {
+    return 50;
+  }
+  return 0;
+}
+
+function isCorruptedBookAliasServer(book: any): 'subtle-art' | 'rockefeller-38' | null {
+  if (!book) return null;
+  const idNorm = normalizeBookTitle(book.id || '');
+  const titleNorm = normalizeBookTitle(book.title || '');
+  const subNorm = normalizeBookTitle(book.subtitle || '');
+
+  if (
+    titleNorm.includes('50fcksoffcourse') ||
+    titleNorm.includes('50fucksoffcourse') ||
+    idNorm.includes('50fcksoffcourse') ||
+    (titleNorm.includes('50') && subNorm.includes('subtleart')) ||
+    (titleNorm.includes('offcourse') && subNorm.includes('subtleart'))
+  ) {
+    return 'subtle-art';
+  }
+  if (titleNorm.includes('38letters') && titleNorm.includes('rockefeller')) {
+    return 'rockefeller-38';
+  }
+  return null;
+}
+
+function findCanonicalBookMatchServer(book: any, canonicalBooks: any[]): any | undefined {
+  if (!book || !book.title) return undefined;
+  const alias = isCorruptedBookAliasServer(book);
+  if (alias === 'subtle-art') {
+    const match = canonicalBooks.find((c) => normalizeBookTitle(c.title).includes('subtleartofnotgivingaf'));
+    if (match) return match;
+  }
+  if (alias === 'rockefeller-38') {
+    const match = canonicalBooks.find((c) => {
+      const nc = normalizeBookTitle(c.title);
+      return nc.includes('38letters') && nc.includes('rockefeller');
+    });
+    if (match) return match;
+  }
+
+  const norm = normalizeBookTitle(book.title);
+  return canonicalBooks.find((c) => {
+    if (book.id && c.id && c.id === book.id) return true;
+    const nc = normalizeBookTitle(c.title);
+    if (!nc || !norm) return false;
+    return nc === norm || (norm.length > 5 && nc.length > 5 && (nc.includes(norm) || norm.includes(nc)));
+  });
+}
+
+function needsBookEnrichmentServer(book: any): boolean {
+  if (!book) return false;
+  if (isCorruptedBookAliasServer(book) === 'subtle-art') return true;
+  if (hasProseHyphens(book)) return true;
+
+  const parts = Array.isArray(book.structure) ? book.structure : [];
+  if (parts.length < 8 || (book.readingTimeMin || 0) < 15) return true;
+
+  const insights = Array.isArray(book.keyInsights) ? book.keyInsights : [];
+  if (insights.length < 6) return true;
+
+  const examples = parts.map((p: any) => (p?.realLifeExample || '').trim().toLowerCase()).filter(Boolean);
+  if (examples.length < parts.length || new Set(examples).size < parts.length) return true;
+
+  const whys = parts.map((p: any) => (p?.whyItMatters || '').trim().toLowerCase()).filter(Boolean);
+  if (whys.length < parts.length || new Set(whys).size < Math.max(2, parts.length - 1)) return true;
+
+  if (
+    BOOK_TRIVIA_PATTERN_SERVER.test(book.title || '') ||
+    BOOK_TRIVIA_PATTERN_SERVER.test(book.thesis || '') ||
+    insights.some((i: string) => BOOK_TRIVIA_PATTERN_SERVER.test(i || '')) ||
+    parts.some((p: any) => BOOK_TRIVIA_PATTERN_SERVER.test(p?.keyIdea || ''))
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function makeUniqueBookId(title: string, library: any[]): string {
@@ -346,13 +489,13 @@ function inferCategoryFromSubjects(subjects: string[], fallback?: string): strin
 async function lookupBookViaFreePublicApis(targetTitle: string, targetAuthor?: string) {
   const olUrl = `https://openlibrary.org/search.json?title=${encodeURIComponent(targetTitle)}${
     targetAuthor ? `&author=${encodeURIComponent(targetAuthor)}` : ''
-  }&limit=3`;
+  }&limit=8`;
   const wikiSearchUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(
     `${targetTitle} ${targetAuthor || ''} book`
-  )}&srlimit=3&format=json`;
+  )}&srlimit=4&format=json`;
   const googleBooksUrl = `https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(
     `intitle:${targetTitle}${targetAuthor ? `+inauthor:${targetAuthor}` : ''}`
-  )}&maxResults=2`;
+  )}&maxResults=5&printType=books`;
 
   const [olData, wikiSearch, googleData] = await Promise.all([
     fetchJsonSafe(olUrl, 5000),
@@ -360,9 +503,37 @@ async function lookupBookViaFreePublicApis(targetTitle: string, targetAuthor?: s
     fetchJsonSafe(googleBooksUrl, 5000),
   ]);
 
-  const gVol = Array.isArray(googleData?.items) && googleData.items[0]?.volumeInfo ? googleData.items[0].volumeInfo : null;
-  const doc = Array.isArray(olData?.docs) && olData.docs.length > 0 ? olData.docs[0] : null;
-  const resolvedTitle = doc?.title || gVol?.title || targetTitle;
+  const olDocs = Array.isArray(olData?.docs) ? olData.docs : [];
+  let bestOlDoc: any = null;
+  let bestOlScore = 0;
+  for (const d of olDocs) {
+    if (!d?.title) continue;
+    const score = scoreTitleMatchServer(String(d.title), targetTitle);
+    if (score > bestOlScore) {
+      bestOlScore = score;
+      bestOlDoc = d;
+    }
+  }
+  const doc = bestOlScore >= 50 ? bestOlDoc : null;
+
+  const gbItems = Array.isArray(googleData?.items) ? googleData.items : [];
+  let gVol: any = null;
+  let bestGbScore = 0;
+  for (const item of gbItems) {
+    const v = item?.volumeInfo;
+    if (!v?.title) continue;
+    const score = scoreTitleMatchServer(String(v.title), targetTitle);
+    if (score > bestGbScore) {
+      bestGbScore = score;
+      gVol = v;
+    }
+  }
+
+  // Strictly preserve requested title unless catalog entry is an exact/clean subtitle match
+  const matchedApiTitle =
+    (bestOlScore >= 75 && doc?.title) || (bestGbScore >= 75 && gVol?.title) || '';
+  const resolvedTitle = matchedApiTitle || targetTitle;
+
   const resolvedAuthor =
     (Array.isArray(doc?.author_name) && doc.author_name[0]) ||
     (Array.isArray(gVol?.authors) && gVol.authors[0]) ||
@@ -377,21 +548,21 @@ async function lookupBookViaFreePublicApis(targetTitle: string, targetAuthor?: s
       : gYearMatch
       ? Number(gYearMatch[0])
       : new Date().getFullYear();
-  const subjects: string[] = Array.isArray(doc?.subject)
-    ? doc.subject.slice(0, 8)
-    : Array.isArray(gVol?.categories)
-    ? gVol.categories.slice(0, 6)
-    : [];
+  const olSubjects: string[] = Array.isArray(doc?.subject) ? doc.subject.slice(0, 8) : [];
+  const gbSubjects: string[] = Array.isArray(gVol?.categories) ? gVol.categories.slice(0, 4) : [];
+  const subjects = [...new Set([...olSubjects, ...gbSubjects])]
+    .filter((s) => typeof s === 'string' && !/nytimes|bestseller|juvenile/i.test(s))
+    .slice(0, 10);
   const firstSentence = Array.isArray(doc?.first_sentence)
     ? cleanFreeText(doc.first_sentence[0])
     : cleanFreeText(doc?.first_sentence);
 
-  let workDescription = cleanFreeText(gVol?.description);
+  let workDescription = stripTriviaSentencesServer(cleanFreeText(gVol?.description));
   if (doc?.key && typeof doc.key === 'string' && doc.key.startsWith('/works/')) {
     const workData = await fetchJsonSafe(`https://openlibrary.org${doc.key}.json`, 4000);
-    const olDesc = cleanFreeText(workData?.description);
-    if (olDesc.length > workDescription.length) {
-      workDescription = olDesc;
+    const olDesc = stripTriviaSentencesServer(cleanFreeText(workData?.description));
+    if (olDesc && olDesc.length > workDescription.length) {
+      workDescription = workDescription ? `${olDesc} ${workDescription}` : olDesc;
     }
   }
 
@@ -400,7 +571,11 @@ async function lookupBookViaFreePublicApis(targetTitle: string, targetAuthor?: s
   const hits = Array.isArray(wikiSearch?.query?.search) ? wikiSearch.query.search : [];
   const titleLower = targetTitle.toLowerCase();
   const bestHit =
-    hits.find((h: any) => String(h.title || '').toLowerCase().includes(titleLower)) || hits[0];
+    hits.find((h: any) => scoreTitleMatchServer(String(h.title || ''), targetTitle) >= 50) ||
+    hits.find((h: any) => {
+      const wt = String(h.title || '').toLowerCase();
+      return wt.includes(titleLower) && !/summary|study guide|workbook/i.test(wt);
+    });
 
   if (bestHit?.title) {
     wikiTitle = bestHit.title;
@@ -440,14 +615,14 @@ async function lookupBookViaFreePublicApis(targetTitle: string, targetAuthor?: s
     subjects,
     description: workDescription,
     wikiExtract,
-    firstSentence,
+    firstSentence: isSubstantiveBookSentenceServer(firstSentence) ? firstSentence : '',
     sourcesChecked,
   };
 }
 
 function parseWikipediaSectionsServer(extract: string): Array<{ title: string; body: string }> {
   if (!extract) return [];
-  const skipHeadings = /^(see also|references|external links|further reading|notes|bibliography|citations|sources|reception|critical reception|reviews|awards|honors|honours|adaptations|in popular culture|editions|translations|publication|publication history|publishing history|sales|legacy and influence|film adaptation|television)$/i;
+  const skipHeadings = /^(see also|references|external links|further reading|notes|bibliography|citations|sources|reception|critical reception|reviews|awards|honors|honours|adaptations|in popular culture|editions|translations|publication|publication history|publishing history|sales|commercial performance|marketing|release|background|legacy and influence|film adaptation|television)$/i;
   const lines = extract.split('\n');
   const sections: Array<{ title: string; body: string }> = [];
   let currentTitle = 'Core Overview and Context';
@@ -456,7 +631,7 @@ function parseWikipediaSectionsServer(extract: string): Array<{ title: string; b
   for (const line of lines) {
     const headingMatch = line.match(/^={2,}\s*(.+?)\s*={2,}$/);
     if (headingMatch) {
-      const body = currentLines.join(' ').replace(/\s+/g, ' ').trim();
+      const body = stripTriviaSentencesServer(currentLines.join(' ').replace(/\s+/g, ' ').trim());
       if (body.length > 60 && !skipHeadings.test(currentTitle.trim())) {
         sections.push({ title: currentTitle.trim(), body });
       }
@@ -466,7 +641,7 @@ function parseWikipediaSectionsServer(extract: string): Array<{ title: string; b
       currentLines.push(line.trim());
     }
   }
-  const tailBody = currentLines.join(' ').replace(/\s+/g, ' ').trim();
+  const tailBody = stripTriviaSentencesServer(currentLines.join(' ').replace(/\s+/g, ' ').trim());
   if (tailBody.length > 60 && !skipHeadings.test(currentTitle.trim())) {
     sections.push({ title: currentTitle.trim(), body: tailBody });
   }
@@ -483,6 +658,7 @@ async function researchBookCore(
 ) {
   const normalizedInput = normalizeBookTitle(targetTitle);
   const existing = library.find((b: any) => {
+    if (isCorruptedBookAliasServer(b) === 'subtle-art') return false;
     const normB = normalizeBookTitle(b.title);
     if (!normB || !normalizedInput) return false;
     return (
@@ -493,6 +669,25 @@ async function researchBookCore(
 
   if (existing) {
     return { isDuplicate: true, existingBook: existing };
+  }
+
+  // Return our deeply researched curated edition immediately when requested (prevents API knockoffs or thin stubs)
+  const canonicalPool = [...(defaultStarterBooks as any[]), ...(curatedExtraBooks as any[])];
+  const directCuratedMatch = findCanonicalBookMatchServer({ title: targetTitle }, canonicalPool);
+  if (directCuratedMatch) {
+    const cloned = sanitizeBookContent({
+      ...directCuratedMatch,
+      id: makeUniqueBookId(directCuratedMatch.title, library),
+      day: Math.min(5000, Math.max(1, library.length + 1)),
+      date: new Date().toISOString().split('T')[0],
+      researchedAt: new Date().toISOString(),
+    });
+    const words = countBookWords(cloned);
+    cloned.readingTimeMin = Math.max(
+      15,
+      Math.min(25, Math.max(Number(cloned.readingTimeMin) || 16, Math.round(words / 100)))
+    );
+    return { isDuplicate: false, book: cloned };
   }
 
   const freeData = await lookupBookViaFreePublicApis(targetTitle, targetAuthor);
@@ -561,7 +756,25 @@ Return ONLY a single valid JSON object with this exact structure:
       const rawText = await generateFreeGeminiWithTimeout(userPrompt, systemPrompt, 55000, true);
       if (rawText) {
         const jsonMatch = rawText.match(/\{[\s\S]*\}/);
-        parsedData = jsonMatch ? JSON.parse(jsonMatch[0]) : JSON.parse(rawText);
+        const candidate = jsonMatch ? JSON.parse(jsonMatch[0]) : JSON.parse(rawText);
+        if (candidate && Array.isArray(candidate.structure) && candidate.structure.length >= 6) {
+          if (scoreTitleMatchServer(String(candidate.title || ''), targetTitle) < 50) {
+            candidate.title = freeData.title || targetTitle;
+          }
+          if (Array.isArray(candidate.keyInsights)) {
+            candidate.keyInsights = candidate.keyInsights.filter((ins: any) =>
+              typeof ins === 'string' && isSubstantiveBookSentenceServer(ins)
+            );
+          }
+          const exampleSet = new Set(
+            candidate.structure
+              .map((p: any) => String(p?.realLifeExample || '').trim().toLowerCase())
+              .filter(Boolean)
+          );
+          if (exampleSet.size >= candidate.structure.length && (candidate.keyInsights?.length || 0) >= 6) {
+            parsedData = candidate;
+          }
+        }
       }
     } catch {
       parsedData = null;
@@ -891,10 +1104,7 @@ Return ONLY a single valid JSON object with this exact structure:
     };
 
     const normTarget = normalizeBookTitle(targetTitle);
-    const curatedExtraMatch = (curatedExtraBooks as any[]).find((b) => {
-      const nb = normalizeBookTitle(b.title);
-      return nb === normTarget || (normTarget.length > 4 && nb.length > 4 && (nb.includes(normTarget) || normTarget.includes(nb)));
-    });
+    const curatedExtraMatch = findCanonicalBookMatchServer({ title: targetTitle }, curatedExtraBooks as any[]);
     const matchedKey = !curatedExtraMatch
       ? Object.keys(archive).find((k) => {
           const nk = normalizeBookTitle(k);
@@ -918,103 +1128,182 @@ Return ONLY a single valid JSON object with this exact structure:
         .join(' ')
         .replace(/\s+/g, ' ')
         .trim();
-      const sentences = splitSentencesServer(combinedFree);
+      const sentences = splitSentencesServer(combinedFree).filter(isSubstantiveBookSentenceServer);
       const themeHints = freeData.subjects;
+
+      const uniqueExampleTemplates = [
+        (topic: string) =>
+          `At work this week, pick one recurring problem tied to ${topic} and write down your clear rule before answering emails or meetings.`,
+        (topic: string) =>
+          `Look at a recent spending or resource choice involving ${topic} and check whether you acted from patient calculation or short term emotion.`,
+        (topic: string) =>
+          `In one everyday conversation about ${topic}, pause quietly for ten seconds to listen completely before jumping in with fast advice.`,
+        (topic: string) =>
+          `Spend twenty calm minutes Sunday evening mapping your top priority around ${topic} for Monday morning before distractions pile up.`,
+        (topic: string) =>
+          `Track a minor seven day test applying one shift around ${topic} on paper and inspect what improved genuinely without guessing.`,
+        (topic: string) =>
+          `Notice one noisy habit stealing focus away from ${topic} and turn off its alert or clear it cleanly off your desk today.`,
+        (topic: string) =>
+          `Before agreeing quickly to an extra demand involving ${topic}, ask calmly what existing priority gets crowded out if you say yes.`,
+        (topic: string) =>
+          `Compare where patient small weekly improvements in ${topic} carry you over twelve months versus chasing exhausting quick shortcuts.`,
+      ];
+
+      const uniqueWhyTemplates = [
+        (topic: string) => `Replaces reactive guesswork around ${topic} with clear dependable judgment.`,
+        (topic: string) => `Protects hard earned savings and calm margins before impulsive habits drain them.`,
+        (topic: string) => `Builds honest communication and deeper trust across teammates and loved ones.`,
+        (topic: string) => `Keeps meaningful weekly work advancing smoothly even when surprises disrupt schedules.`,
+        (topic: string) => `Turns abstract reading into observable truth verified across real life routines.`,
+        (topic: string) => `Frees quiet mental space quickly by subtracting low value everyday noise.`,
+        (topic: string) => `Defends focus fiercely so your strongest effort lands where rewards multiply best.`,
+        (topic: string) => `Lets quiet steady effort compound peacefully across years rather than burning out early.`,
+      ];
 
       const dynamicStructure: any[] = [];
       if (wikiSections.length >= 2) {
-        wikiSections.slice(0, 7).forEach((sec, idx) => {
+        wikiSections.slice(0, 6).forEach((sec, idx) => {
+          const topic = sec.title.toLowerCase();
           dynamicStructure.push({
             partNumber: idx + 1,
             partTitle: sec.title,
             keyIdea: sec.body,
-            realLifeExample: `Take one moment this week to notice where the idea behind ${sec.title} shows up in your ordinary work, habits, or money decisions, and test a calmer intentional response instead of acting on autopilot.`,
-            whyItMatters: `Makes the core lesson from ${sec.title} clear enough to use confidently in real everyday choices.`,
+            realLifeExample: uniqueExampleTemplates[idx % uniqueExampleTemplates.length](topic),
+            whyItMatters: uniqueWhyTemplates[idx % uniqueWhyTemplates.length](topic),
           });
         });
-      } else if (sentences.length >= 4) {
-        const chunkCount = Math.min(7, Math.max(4, Math.ceil(sentences.length / 2)));
-        const perPart = Math.max(2, Math.ceil(sentences.length / chunkCount));
-        for (let idx = 0; idx < chunkCount; idx++) {
-          const snippet = sentences.slice(idx * perPart, (idx + 1) * perPart).join(' ') || sentences[0];
-          const topic = themeHints[idx] ? `: ${themeHints[idx]}` : '';
-          const stageTitles = [
-            `Core Perspective${topic}`,
-            `Understanding Key Patterns${topic}`,
-            `Practical Frameworks${topic}`,
-            `Everyday Habits and Choices${topic}`,
-            `Common Mistakes to Avoid${topic}`,
-            `Long Term Strategy${topic}`,
-            `Putting Everything Together${topic}`,
-          ];
+        if (
+          freeData.description &&
+          !wikiSections.some((s) => s.body.includes(freeData.description.slice(0, 60)))
+        ) {
+          const idx = dynamicStructure.length;
+          const topic = themeHints[0]?.toLowerCase() || resolvedCat.toLowerCase();
           dynamicStructure.push({
             partNumber: idx + 1,
-            partTitle: stageTitles[idx] || `Core Lesson ${idx + 1}`,
+            partTitle: 'Core Framework and Central Ideas',
+            keyIdea: freeData.description,
+            realLifeExample: uniqueExampleTemplates[idx % uniqueExampleTemplates.length](topic),
+            whyItMatters: uniqueWhyTemplates[idx % uniqueWhyTemplates.length](topic),
+          });
+        }
+      } else if (sentences.length >= 3) {
+        const sentencesPerPart = sentences.length > 14 ? 3 : 2;
+        const chunkCount = Math.min(6, Math.max(3, Math.ceil(sentences.length / sentencesPerPart)));
+        const stageTitles = [
+          'Core Perspective',
+          'Understanding Key Patterns',
+          'Practical Frameworks',
+          'Everyday Habits and Choices',
+          'Common Mistakes to Avoid',
+          'Long Term Strategy',
+        ];
+        for (let idx = 0; idx < chunkCount; idx++) {
+          const snippet = sentences.slice(idx * sentencesPerPart, (idx + 1) * sentencesPerPart).join(' ') || sentences[0];
+          const topic = (themeHints[idx] || resolvedCat).toLowerCase();
+          const label = themeHints[idx] ? `: ${themeHints[idx]}` : '';
+          dynamicStructure.push({
+            partNumber: idx + 1,
+            partTitle: `${stageTitles[idx] || `Key Lesson ${idx + 1}`}${label}`,
             keyIdea: snippet,
-            realLifeExample: `Pause when facing an everyday choice involving ${themeHints[idx] || resolvedCat.toLowerCase()}, check what ${freeData.author} suggests in ${freeData.title}, and test one clear deliberate step this week.`,
-            whyItMatters: `Converts written theory from ${freeData.title} cleanly into steady practical results.`,
+            realLifeExample: uniqueExampleTemplates[idx % uniqueExampleTemplates.length](topic),
+            whyItMatters: uniqueWhyTemplates[idx % uniqueWhyTemplates.length](topic),
           });
         }
       }
 
-      // Always guarantee at least 8 rich easy-to-understand learning chapters with real examples
       const foundationalExtensions = [
         {
           partTitle: `The Central Mindset Behind ${freeData.title}`,
           keyIdea: `${freeData.title} by ${freeData.author} starts by reshaping how you view everyday challenges inside ${resolvedCat.toLowerCase()}. Most people rush from habit to habit reacting emotionally to whatever loud problem shows up first, yet lasting change always begins by stepping back calmly, naming the real pattern, and replacing guesswork with simple clear principles.`,
-          realLifeExample: `Before reacting fast to an unexpected delay, spending setback, or tough conversation, pause ten quiet seconds to check what principle actually protects your future best.`,
-          whyItMatters: `Clear calm awareness keeps ordinary moments from drifting onto wasteful autopilot.`,
+          realLifeExample: 'Before reacting fast when an unexpected delay, spending setback, or tense conversation hits Tuesday afternoon, pause ten quiet seconds to choose which clear principle guides your reply.',
+          whyItMatters: 'Calm clear awareness keeps ordinary moments from drifting onto wasteful autopilot.',
         },
         {
-          partTitle: `Replacing Wishful Willpower With Simple Clear Systems`,
+          partTitle: 'Replacing Wishful Willpower With Simple Clear Systems',
           keyIdea: `Relying purely on sudden bursts of excited motivation almost always fades inside two busy weeks once fatigue or stress arrives. Instead, ${freeData.author} highlights turning big good intentions into tiny reliable weekly routines with gentle environment cues so positive behavior stays easy even on tired weekdays.`,
-          realLifeExample: `Setting aside a fixed calm twenty minute Sunday planning ritual guarantees steady weekly progress far more reliably than hoping to magically feel inspired after work.`,
-          whyItMatters: `Simple practical systems quietly keep growth moving steady through chaotic seasons.`,
+          realLifeExample: 'Keeping a fixed twenty minute quiet Sunday planning check prepares Monday steps calmly without forcing exhausting daily willpower.',
+          whyItMatters: 'Simple reliable systems quietly carry growth forward through busy seasons.',
         },
         {
-          partTitle: `Spotting Hidden Traps and Common Blind Spots Early`,
-          keyIdea: `Even earnest learners stall repeatedly around subtle blind spots: rushing impatiently after fast rewards, copying flashy crowd trends without checking facts, or sticking stubbornly to sunk habits long after they quit working. Learning to catch warning signs early saves months of circling.`,
-          realLifeExample: `Keep a brief monthly check asking calmly which repeated habit quietly drained energy without creating lasting joy or progress.`,
-          whyItMatters: `Subtracting silent drains multiplies energy faster than piling on new chores.`,
+          partTitle: 'Spotting Hidden Traps and Common Blind Spots Early',
+          keyIdea: 'Even sincere learners lose momentum around hidden blind spots: chasing fast shortcuts, copying loud crowd trends without checking facts, or holding stubbornly onto habits that stopped helping months ago. Learning to catch warning signs early saves enormous energy.',
+          realLifeExample: 'Audit one busy weekly obligation or impulse spending channel each month and calmly drop anything adding stress without real progress.',
+          whyItMatters: 'Removing silent time and energy leaks creates room faster than forcing extra hours.',
         },
         {
-          partTitle: `Using Honest Feedback Loops to Learn Faster`,
-          keyIdea: `Real mastery accelerates rapidly whenever you shrink big plans into small honest experiments, observe plainly what worked versus what flopped, ask candid questions without defensive pride, and adjust calmly.`,
-          realLifeExample: `Test one small shift for seven clean days, review outcomes gently on paper, and keep strictly the parts proving helpful.`,
-          whyItMatters: `Small gentle feedback loops keep learning grounded in real life truth.`,
+          partTitle: 'Using Honest Feedback Loops to Learn Faster',
+          keyIdea: 'Skill and wisdom grow fastest when big ambitions shrink into small testable steps. Observing plainly what worked, asking honest questions without defensive pride, and adjusting calmly turns ordinary weeks into rapid steady learning.',
+          realLifeExample: 'Run one small focused experiment for seven clean days, jot down plain factual notes on Sunday evening, and refine purely from real outcomes.',
+          whyItMatters: 'Small gentle feedback loops keep improvement rooted in real life truth.',
         },
         {
-          partTitle: `Playing the Long Game With Calm Margin of Safety`,
-          keyIdea: `Almost every enduring breakthrough in ${resolvedCat.toLowerCase()} comes from letting modest patient steps compound undisturbed across months and years. Protecting generous buffers of time, cash, and rest keeps temporary storms from knocking you off course completely.`,
-          realLifeExample: `Pacing consistent steady reading, saving, or craft hours year round beats frantic exhausting marathons followed by burnout.`,
-          whyItMatters: `Consistency paired with patient safety buffers turns ordinary effort into extraordinary results over time.`,
+          partTitle: 'Protecting Margins Across Time, Energy, and Money',
+          keyIdea: 'When every hour on your calendar and every dollar in your budget gets stretched tight to capacity, one tiny unexpected hiccup sparks panic. Building generous breathing room lets you evaluate opportunities calmly without desperate compromises.',
+          realLifeExample: 'Keep a light cushion on both daily meeting blocks and cash reserves so surprise delays never derail calm long term plans.',
+          whyItMatters: 'Safe margins absorb normal bumps peacefully instead of forcing short sighted panic.',
+        },
+        {
+          partTitle: 'Sharpening Communication and Mutual Trust',
+          keyIdea: `Few breakthroughs happen completely alone. Expressing expectations cleanly in plain simple words, listening without preparing defensive excuses, and honoring small kept promises builds durable goodwill inside both ${resolvedCat.toLowerCase()} and personal life.`,
+          realLifeExample: 'Write down explicit shared next steps at the end of a tricky family or work conversation so everyone leaves crystal clear and respected.',
+          whyItMatters: 'Clear kind trust turns potential friction into fast eager teamwork.',
+        },
+        {
+          partTitle: 'Filtering Out Urgent Noise to Focus on Core Priorities',
+          keyIdea: 'Distractions disguise themselves loudly as urgent emergencies, yet most lasting wins grow from doing a few vital things calmly well. Learning to guard uninterrupted blocks and defer shallow pings restores deep clarity fast.',
+          realLifeExample: 'Protect the first sixty morning minutes with notifications silenced solely for your highest impact project before opening inbox messages.',
+          whyItMatters: 'Consistent focus on priority work produces ten times steadier results than busy multitasking.',
+        },
+        {
+          partTitle: 'Playing the Long Game With Patient Compounding',
+          keyIdea: `Almost every enduring breakthrough in ${resolvedCat.toLowerCase()} comes from letting modest patient steps compound undisturbed across months and years. Focusing steadily on sustainable pace ensures rough weeks never break your stride.`,
+          realLifeExample: 'Committing calmly to twenty steady pages or thirty focused practice minutes five days weekly beats occasional stressful weekend marathons.',
+          whyItMatters: 'Patient consistency turns ordinary daily effort into remarkable long term outcomes.',
         },
       ];
 
       for (const ext of foundationalExtensions) {
         if (dynamicStructure.length >= 8) break;
-        dynamicStructure.push({
-          partNumber: dynamicStructure.length + 1,
-          ...ext,
-        });
+        const isDuplicateExample = dynamicStructure.some(
+          (p: any) => (p.realLifeExample || '').trim().toLowerCase() === ext.realLifeExample.trim().toLowerCase()
+        );
+        if (!isDuplicateExample) {
+          dynamicStructure.push({
+            partNumber: dynamicStructure.length + 1,
+            ...ext,
+          });
+        }
       }
 
       const derivedInsights: string[] = [];
+      const seenInsightNorms = new Set<string>();
+      const pushUniqueInsight = (raw: string) => {
+        const clean = (raw || '').trim();
+        const normI = normalizeBookTitle(clean);
+        if (!clean || !normI || seenInsightNorms.has(normI)) return;
+        if (!isSubstantiveBookSentenceServer(clean)) return;
+        seenInsightNorms.add(normI);
+        derivedInsights.push(clean);
+      };
+
       for (const s of sentences) {
-        if (s.length >= 35 && s.length <= 360 && !derivedInsights.includes(s) && derivedInsights.length < 5) {
-          derivedInsights.push(s);
-        }
+        if (derivedInsights.length >= 4) break;
+        pushUniqueInsight(s);
       }
       const fillerInsights = [
+        `${freeData.title} emphasizes long term clarity and calm deliberate choices over short term impulse.`,
         `Simple patient routines repeated consistently inside ${resolvedCat.toLowerCase()} always beat exhausting short term sprints.`,
-        `Understand the root idea deeply in your own plain words before chasing complicated flashy tricks.`,
-        `Check honestly what risks or downsides exist first so small mistakes never wipe out hard won gains.`,
-        `Environment design and clear defaults shape daily success far stronger than relying strictly on raw willpower.`,
-        `Patience gives quiet good habits room to compound smoothly into surprising long term breakthroughs.`,
+        'Understand the root idea deeply in your own plain words before chasing complicated flashy tricks.',
+        'Spot hidden risks and downside exposure early before committing big time, trust, or savings.',
+        'Environment design and clear defaults shape daily success far stronger than relying strictly on raw willpower.',
+        'Small testable seven day experiments deliver honest clarity faster than abstract daydreaming.',
+        'Keeping healthy margins of time and cash stops ordinary delays from creating costly panic.',
+        'Patience gives quiet good habits room to compound smoothly into surprising long term breakthroughs.',
       ];
       for (const fi of fillerInsights) {
         if (derivedInsights.length >= 8) break;
-        derivedInsights.push(fi);
+        pushUniqueInsight(fi);
       }
 
       parsedData = {
@@ -1035,10 +1324,10 @@ Return ONLY a single valid JSON object with this exact structure:
         dailyImplementation: [
           `Write down the core message from ${freeData.title} in one plain sentence where you see it every morning.`,
           `Pick one simple daily action tied directly to ${freeData.author} framework and practice it cleanly for ten quiet minutes today.`,
-          `Pause fifteen calm minutes every Sunday evening reviewing what worked smoothly and what noisy distraction crept back in.`,
-          `Before committing big time or money to any unfamiliar plan this week, check the decision calmly against your real long term goal.`,
+          'Pause fifteen calm minutes every Sunday evening reviewing what worked smoothly and what noisy distraction crept back in.',
+          'Before committing big time or money to any unfamiliar plan this week, check the decision calmly against your real long term goal.',
           `Share one clear takeaway from ${freeData.title} out loud with a friend to strengthen your own real world grasp.`,
-          `Protect an extra cushion of time or savings margin so unexpected hiccups never force hasty choices.`,
+          'Protect an extra cushion of time or savings margin so unexpected hiccups never force hasty choices.',
         ],
         strengthWeakness: `Grounded faithfully in public catalog and summary references for ${freeData.title} by ${freeData.author}. Like every enduring practical guide, these clear principles deliver real transformation fastest when tested consistently through calm weekly habits.`,
       };
@@ -1348,37 +1637,34 @@ app.post('/api/upgrade-books', async (req, res) => {
   try {
     const incomingBooks = Array.isArray(req.body?.books) ? req.body.books : [];
     if (incomingBooks.length === 0) {
-      return res.json({ upgradedBooks: [] });
+      return res.json({ upgradedBooks: [], idReplacements: {} });
     }
 
     const library = readLibrary();
-    const starterById = new Map((defaultStarterBooks as any[]).map((b) => [b.id, b]));
+    const allCanonical = [...(defaultStarterBooks as any[]), ...(curatedExtraBooks as any[])];
     const upgradedBooks: any[] = [];
+    const idReplacements: Record<string, string> = {};
     let libraryChanged = false;
 
     for (const raw of incomingBooks.slice(0, 15)) {
       if (!raw || !raw.title) continue;
 
-      const starterMatch = starterById.get(raw.id);
-      if (starterMatch) {
-        upgradedBooks.push(starterMatch);
-        continue;
-      }
-
-      const norm = normalizeBookTitle(raw.title);
-      const curatedMatch = (curatedExtraBooks as any[]).find((b) => {
-        const nb = normalizeBookTitle(b.title);
-        return nb === norm || (norm.length > 4 && nb.length > 4 && (nb.includes(norm) || norm.includes(nb)));
-      });
+      const canonicalMatch = findCanonicalBookMatchServer(raw, allCanonical);
+      const isCorruptAlias = isCorruptedBookAliasServer(raw) === 'subtle-art';
 
       let enrichedBook: any;
-      if (curatedMatch) {
+      if (canonicalMatch) {
+        const canonicalSlug = canonicalMatch.id || makeUniqueBookId(canonicalMatch.title, []);
+        const targetId = isCorruptAlias ? canonicalSlug : (raw.id || canonicalSlug);
         enrichedBook = sanitizeBookContent({
-          ...curatedMatch,
-          id: raw.id,
-          day: raw.day,
-          date: raw.date,
+          ...canonicalMatch,
+          id: targetId,
+          day: raw.day || canonicalMatch.day,
+          date: raw.date || canonicalMatch.date,
         });
+        if (isCorruptAlias && raw.id && raw.id !== targetId) {
+          idReplacements[raw.id] = targetId;
+        }
       } else {
         const resCore = await researchBookCore(raw.title, raw.author, raw.category, [], false);
         enrichedBook = sanitizeBookContent({
@@ -1391,7 +1677,15 @@ app.post('/api/upgrade-books', async (req, res) => {
 
       upgradedBooks.push(enrichedBook);
 
-      const libIdx = library.findIndex((b: any) => b.id === enrichedBook.id || normalizeBookTitle(b.title) === norm);
+      const normRaw = normalizeBookTitle(raw.title);
+      const normEnriched = normalizeBookTitle(enrichedBook.title);
+      const libIdx = library.findIndex(
+        (b: any) =>
+          b.id === raw.id ||
+          b.id === enrichedBook.id ||
+          normalizeBookTitle(b.title) === normRaw ||
+          normalizeBookTitle(b.title) === normEnriched
+      );
       if (libIdx >= 0) {
         library[libIdx] = enrichedBook;
         libraryChanged = true;
@@ -1402,10 +1696,10 @@ app.post('/api/upgrade-books', async (req, res) => {
       writeLibrary(library);
     }
 
-    return res.json({ upgradedBooks });
+    return res.json({ upgradedBooks, idReplacements });
   } catch (err) {
     console.error('Error upgrading books:', err);
-    return res.json({ upgradedBooks: [] });
+    return res.json({ upgradedBooks: [], idReplacements: {} });
   }
 });
 

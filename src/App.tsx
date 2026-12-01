@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import { Book, PendingBookDownload } from './types';
 import defaultLibraryData from './data/defaultLibrary.json';
+import curatedExtraBooksData from './data/curatedExtraBooks.json';
 import { Header } from './components/Header';
 import { RightSidebar, LibraryFilter, AddBookFeedback } from './components/RightSidebar';
 import { GrowthModule } from './components/GrowthModule';
@@ -21,6 +22,8 @@ import {
   mergeLibraries,
   normalizeTitle,
   needsBookEnrichment,
+  findCanonicalBookMatch,
+  isCorruptedBookAlias,
 } from './utils/libraryStorage';
 import { sanitizeBookContent } from './utils/textSanitizer';
 import { getSharedBookIdFromUrl, getShortBookShareId } from './utils/formatters';
@@ -60,8 +63,38 @@ import { Loader2, BookX, CheckCircle, AlertCircle, WifiOff, UserPlus, X } from '
 import { useOnlineStatus } from './hooks/useOnlineStatus';
 
 const DEFAULT_BOOKS = defaultLibraryData as Book[];
+const CURATED_EXTRA_BOOKS = curatedExtraBooksData as Book[];
 const TUTORIAL_SEEN_KEY = 'read_a_book_tutorial_seen_v1';
 const GENERIC_ADD_BOOK_ERROR = 'Failed to add the book. Please try again.';
+
+function slugifyBookId(title: string): string {
+  return (
+    title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/(^-|-$)/g, '')
+      .slice(0, 100) || 'book'
+  );
+}
+
+function upgradeExistingCanonicalBooks(books: Book[]): Book[] {
+  const allCanonical = [...DEFAULT_BOOKS, ...CURATED_EXTRA_BOOKS];
+  return books.map((book) => {
+    const canonical = findCanonicalBookMatch(book, allCanonical);
+    if (!canonical) return book;
+    const isCorruptAlias = isCorruptedBookAlias(book) === 'subtle-art';
+    const canonicalId = canonical.id || slugifyBookId(canonical.title);
+    if (isCorruptAlias || needsBookEnrichment(book)) {
+      return sanitizeBookContent({
+        ...canonical,
+        id: isCorruptAlias ? canonicalId : (book.id || canonicalId),
+        day: book.day || canonical.day,
+        date: book.date || canonical.date,
+      });
+    }
+    return book;
+  });
+}
 
 function findBookByShareParam(books: Book[], shareParam: string): Book | undefined {
   const trimmed = shareParam.trim();
@@ -103,7 +136,7 @@ export default function App() {
   const initialSharedBookParam = useMemo(() => getSharedBookIdFromUrl(), []);
 
   const [library, setLibrary] = useState<Book[]>(() => {
-    const stored = getStoredLibrary();
+    const stored = upgradeExistingCanonicalBooks(getStoredLibrary());
     const { merged } = mergeLibraries(DEFAULT_BOOKS, stored);
     return merged;
   });
@@ -265,6 +298,7 @@ export default function App() {
 
     const unsubAuth = onAuthStateChanged(auth, async (user) => {
       cleanupUserListeners();
+      upgradedCustomIdsRef.current.clear();
       setAuthUser(user);
       setIsAuthReady(true);
 
@@ -274,7 +308,7 @@ export default function App() {
         setFilterMode('all');
         setReadStatusMap(getStoredReadStatus());
         setLibrary((prev) => {
-          const { merged } = mergeLibraries(DEFAULT_BOOKS, prev);
+          const { merged } = mergeLibraries(DEFAULT_BOOKS, upgradeExistingCanonicalBooks(prev));
           return merged;
         });
         return;
@@ -289,8 +323,8 @@ export default function App() {
         await seedDefaultBooksIfEmpty(user.uid, DEFAULT_BOOKS);
         if (cancelled || auth.currentUser?.uid !== user.uid) return;
 
-        // Upgrade any previously seeded starter books if canonical defaults gained richer detail
-        await refreshStarterBooksInFirestore(user.uid, DEFAULT_BOOKS);
+        // Upgrade any previously seeded starter books, outdated curated books, or corrupted titles
+        await refreshStarterBooksInFirestore(user.uid, DEFAULT_BOOKS, CURATED_EXTRA_BOOKS);
         if (cancelled || auth.currentUser?.uid !== user.uid) return;
 
         // Subscribe to real-time private profile (@username, tutorialCompleted)
@@ -303,9 +337,10 @@ export default function App() {
 
         // Subscribe to real-time Firestore books & merge with starter 20 books
         unsubBooks = subscribeUserBooks(user.uid, (cloudBooks) => {
+          const upgradedCloud = upgradeExistingCanonicalBooks(cloudBooks);
           setLibrary((prev) => {
-            const { merged: withDefaults } = mergeLibraries(DEFAULT_BOOKS, cloudBooks);
-            const { merged: fullMerged } = mergeLibraries(withDefaults, prev);
+            const { merged: withDefaults } = mergeLibraries(DEFAULT_BOOKS, upgradedCloud);
+            const { merged: fullMerged } = mergeLibraries(withDefaults, upgradeExistingCanonicalBooks(prev));
             saveStoredLibrary(fullMerged);
             return fullMerged;
           });
@@ -406,47 +441,95 @@ export default function App() {
     return [...unread, ...completed];
   }, [library, readStatusMap, filterMode, searchQuery]);
 
-  // Background upgrade for any previously user-added books needing 15-20 min enrichment or hyphen removal
+  // Background upgrade for any previously user-added books needing 15-20 min enrichment, unique examples, or knockoff cleanup
   useEffect(() => {
     const defaultIds = new Set(DEFAULT_BOOKS.map((b) => b.id));
+    const userScope = authUser?.uid || 'guest';
     const candidatesToUpgrade = library.filter(
-      (b) => !defaultIds.has(b.id) && !upgradedCustomIdsRef.current.has(b.id) && needsBookEnrichment(b)
+      (b) =>
+        !defaultIds.has(b.id) &&
+        !upgradedCustomIdsRef.current.has(`${userScope}:${b.id}`) &&
+        needsBookEnrichment(b)
     );
     if (candidatesToUpgrade.length === 0) return;
 
-    candidatesToUpgrade.forEach((b) => upgradedCustomIdsRef.current.add(b.id));
+    candidatesToUpgrade.forEach((b) => upgradedCustomIdsRef.current.add(`${userScope}:${b.id}`));
 
     let cancelled = false;
     (async () => {
       try {
-        let upgradedList: Book[] = [];
-        try {
-          const res = await fetch('/api/upgrade-books', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ books: candidatesToUpgrade }),
-          });
-          if (res.ok) {
-            const data = await res.json();
-            if (Array.isArray(data?.upgradedBooks)) {
-              upgradedList = data.upgradedBooks.map((b: Book) => sanitizeBookContent(b));
+        const localUpgraded: Book[] = [];
+        const remainingForServer: Book[] = [];
+        const idReplacements = new Map<string, string>();
+
+        for (const candidate of candidatesToUpgrade) {
+          const canonical = findCanonicalBookMatch(candidate, CURATED_EXTRA_BOOKS);
+          if (canonical) {
+            const isCorruptAlias = isCorruptedBookAlias(candidate) === 'subtle-art';
+            const canonicalId = canonical.id || slugifyBookId(canonical.title);
+            const nextId = isCorruptAlias ? canonicalId : (candidate.id || canonicalId);
+            if (isCorruptAlias && candidate.id !== nextId) {
+              idReplacements.set(candidate.id, nextId);
             }
+            localUpgraded.push(
+              sanitizeBookContent({
+                ...canonical,
+                id: nextId,
+                day: candidate.day || canonical.day,
+                date: candidate.date || canonical.date,
+              })
+            );
+          } else {
+            remainingForServer.push(candidate);
           }
-        } catch {
-          // fallback below ensures hyphens are still removed cleanly offline
         }
 
-        if (upgradedList.length === 0) {
-          upgradedList = candidatesToUpgrade.map((b) => sanitizeBookContent(b));
+        let serverUpgraded: Book[] = [];
+        if (remainingForServer.length > 0) {
+          try {
+            const res = await fetch('/api/upgrade-books', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ books: remainingForServer }),
+            });
+            if (res.ok) {
+              const data = await res.json();
+              if (Array.isArray(data?.upgradedBooks)) {
+                serverUpgraded = data.upgradedBooks.map((b: Book) => sanitizeBookContent(b));
+              }
+              if (data?.idReplacements && typeof data.idReplacements === 'object') {
+                for (const [oldId, newId] of Object.entries(data.idReplacements)) {
+                  if (typeof newId === 'string') idReplacements.set(oldId, newId);
+                }
+              }
+            }
+          } catch {
+            // fallback below ensures hyphens are still removed cleanly offline
+          }
+
+          if (serverUpgraded.length === 0) {
+            serverUpgraded = remainingForServer.map((b) => sanitizeBookContent(b));
+          }
         }
+
+        const upgradedList = [...localUpgraded, ...serverUpgraded];
         if (cancelled || upgradedList.length === 0) return;
 
         const upgradeById = new Map(upgradedList.map((b) => [b.id, b]));
         setLibrary((prev) => {
-          const next = prev.map((b) => upgradeById.get(b.id) || b);
-          saveStoredLibrary(next);
-          return next;
+          const mapped = prev.map((b) => {
+            const replacedId = idReplacements.get(b.id);
+            return upgradeById.get(replacedId || b.id) || b;
+          });
+          const { merged } = mergeLibraries(DEFAULT_BOOKS, mapped);
+          saveStoredLibrary(merged);
+          return merged;
         });
+
+        const replacedSelectedId = idReplacements.get(selectedBookId);
+        if (replacedSelectedId) {
+          setSelectedBookId(replacedSelectedId);
+        }
 
         if (authUser) {
           void updateUserBooksInFirestore(authUser.uid, upgradedList).catch((err) => {
@@ -461,7 +544,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [library, authUser]);
+  }, [library, authUser, selectedBookId]);
 
   const activeBook = useMemo(() => {
     return library.find((b) => b.id === selectedBookId) || filteredBooks[0] || library[0] || null;
@@ -939,7 +1022,7 @@ export default function App() {
               />
             ) : (
               <>
-                <GrowthModule readStatusMap={readStatusMap} />
+                <GrowthModule readStatusMap={readStatusMap} books={library} />
 
                 {filteredBooks.length > 0 || pendingDownloads.length > 0 ? (
                   <BookGrid
