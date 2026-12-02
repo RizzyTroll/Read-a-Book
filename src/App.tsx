@@ -25,9 +25,9 @@ import {
   findCanonicalBookMatch,
   isCorruptedBookAlias,
 } from './utils/libraryStorage';
-import { sanitizeBookContent } from './utils/textSanitizer';
+import { countBookWords, sanitizeBookContent } from './utils/textSanitizer';
 import { getSharedBookIdFromUrl, getShortBookShareId } from './utils/formatters';
-import { addBooksOnClientViaFreeApis } from './utils/freeBookApi';
+import { addBooksOnClientViaFreeApis, isTitleInLibrary } from './utils/freeBookApi';
 import {
   DAILY_BOOK_ADD_LIMIT,
   getLocalDateKey,
@@ -44,11 +44,16 @@ import {
 import { auth } from './firebase';
 import {
   awaitPendingSignup,
+  deleteUserBookDocsFromFirestore,
+  fetchSharedBooksCatalogFromFirestore,
+  findSharedBookInFirestore,
+  getSharedBookByIdFromFirestore,
   incrementFirestoreDailyQuota,
   logOutUser,
   markTutorialCompletedInFirestore,
   refreshStarterBooksInFirestore,
   saveBookReadProgressToFirestore,
+  saveSharedBooksToFirestore,
   seedDefaultBooksIfEmpty,
   subscribeDailyQuota,
   subscribeUserBooks,
@@ -79,21 +84,33 @@ function slugifyBookId(title: string): string {
 
 function upgradeExistingCanonicalBooks(books: Book[]): Book[] {
   const allCanonical = [...DEFAULT_BOOKS, ...CURATED_EXTRA_BOOKS];
-  return books.map((book) => {
+  const deduped: Book[] = [];
+  const seenIds = new Set<string>();
+  const seenNorms = new Set<string>();
+
+  for (const book of books) {
     const canonical = findCanonicalBookMatch(book, allCanonical);
-    if (!canonical) return book;
-    const isCorruptAlias = isCorruptedBookAlias(book) === 'subtle-art';
-    const canonicalId = canonical.id || slugifyBookId(canonical.title);
-    if (isCorruptAlias || needsBookEnrichment(book)) {
-      return sanitizeBookContent({
-        ...canonical,
-        id: isCorruptAlias ? canonicalId : (book.id || canonicalId),
-        day: book.day || canonical.day,
-        date: book.date || canonical.date,
-      });
+    let resolved = book;
+    if (canonical) {
+      const isCorruptAlias = isCorruptedBookAlias(book) === 'subtle-art';
+      const canonicalId = canonical.id || slugifyBookId(canonical.title);
+      if (isCorruptAlias || needsBookEnrichment(book)) {
+        resolved = sanitizeBookContent({
+          ...canonical,
+          id: isCorruptAlias ? canonicalId : (book.id || canonicalId),
+          day: book.day || canonical.day,
+          date: book.date || canonical.date,
+        });
+      }
     }
-    return book;
-  });
+    const norm = normalizeTitle(resolved.title);
+    if (seenIds.has(resolved.id) || (norm && seenNorms.has(norm))) continue;
+    seenIds.add(resolved.id);
+    if (norm) seenNorms.add(norm);
+    deduped.push(resolved);
+  }
+
+  return deduped;
 }
 
 function findBookByShareParam(books: Book[], shareParam: string): Book | undefined {
@@ -303,7 +320,7 @@ export default function App() {
       setIsAuthReady(true);
 
       if (!user) {
-        // Guest mode: always show all 20+ books and load clean guest read progress
+        // Guest mode: show starter 20 + guest's locally saved books cleanly
         setUserProfile(null);
         setFilterMode('all');
         setReadStatusMap(getStoredReadStatus());
@@ -335,14 +352,13 @@ export default function App() {
           }
         });
 
-        // Subscribe to real-time Firestore books & merge with starter 20 books
+        // Subscribe to this user's Firestore books (scoped strictly to DEFAULT_BOOKS + user's own added books)
         unsubBooks = subscribeUserBooks(user.uid, (cloudBooks) => {
           const upgradedCloud = upgradeExistingCanonicalBooks(cloudBooks);
-          setLibrary((prev) => {
-            const { merged: withDefaults } = mergeLibraries(DEFAULT_BOOKS, upgradedCloud);
-            const { merged: fullMerged } = mergeLibraries(withDefaults, upgradeExistingCanonicalBooks(prev));
-            saveStoredLibrary(fullMerged);
-            return fullMerged;
+          setLibrary(() => {
+            const { merged: userLibrary } = mergeLibraries(DEFAULT_BOOKS, upgradedCloud);
+            saveStoredLibrary(userLibrary);
+            return userLibrary;
           });
         });
 
@@ -367,37 +383,54 @@ export default function App() {
     };
   }, []);
 
-  // Load and bidirectionally sync library with backend API (when available)
+  // Sync starter 20 books + locally added books with Express shared cache (without leaking other users' extras automatically)
   useEffect(() => {
     async function loadAndSyncData() {
       try {
-        const storedLocal = getStoredLibrary();
+        const storedLocal = upgradeExistingCanonicalBooks(getStoredLibrary());
         const { merged: baseline } = mergeLibraries(DEFAULT_BOOKS, storedLocal);
+        const defaultNorms = new Set(DEFAULT_BOOKS.map((b) => normalizeTitle(b.title)));
+        const localNorms = new Set(storedLocal.map((b) => normalizeTitle(b.title)));
+        const localIds = new Set(storedLocal.map((b) => b.id));
 
         const libRes = await fetch('/api/library');
         if (libRes.ok) {
           const libData = await libRes.json();
-          const serverBooks: Book[] = libData.library || [];
-          const { merged, newForServer } = mergeLibraries(serverBooks, baseline);
+          const serverBooks: Book[] = upgradeExistingCanonicalBooks(libData.library || []);
+          const { newForServer } = mergeLibraries(serverBooks, baseline);
 
-          if (merged.length > 0) {
-            setLibrary(merged);
-            saveStoredLibrary(merged);
-            if (!selectedBookId) {
-              setSelectedBookId(merged[0].id);
+          // Only apply server updates for starter books + books already present in this browser's storage
+          const relevantServerBooks = serverBooks.filter(
+            (sb) =>
+              defaultNorms.has(normalizeTitle(sb.title)) ||
+              localIds.has(sb.id) ||
+              localNorms.has(normalizeTitle(sb.title))
+          );
+
+          if (!auth.currentUser) {
+            const { merged: guestMerged } = mergeLibraries(relevantServerBooks, baseline);
+            if (guestMerged.length > 0) {
+              setLibrary(guestMerged);
+              saveStoredLibrary(guestMerged);
+              if (!selectedBookId) {
+                setSelectedBookId(guestMerged[0].id);
+              }
             }
           }
 
-          if (newForServer.length > 0) {
+          const cleanExtrasForServer = newForServer.filter(
+            (b) => !needsBookEnrichment(b) && isCorruptedBookAlias(b) !== 'subtle-art'
+          );
+          if (cleanExtrasForServer.length > 0) {
             await fetch('/api/sync-library', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ books: newForServer }),
+              body: JSON.stringify({ books: cleanExtrasForServer }),
             }).catch(() => {});
           }
         }
       } catch {
-        // Static hosting (e.g. Vercel without Express) gracefully relies on DEFAULT_BOOKS + Firestore
+        // Static hosting gracefully relies on DEFAULT_BOOKS + Firestore
       } finally {
         setIsLoading(false);
       }
@@ -406,17 +439,58 @@ export default function App() {
     loadAndSyncData();
   }, []);
 
-  // Resolve shared book deep links once async server or Firestore books load
+  // Resolve shared book deep links (?book=ID) from personal library, curated catalog, Firestore /sharedBooks, or Express cache
   useEffect(() => {
     const pendingId = pendingSharedBookRef.current;
     if (!pendingId) return;
-    const matched = findBookByShareParam(library, pendingId);
-    if (matched) {
-      setSelectedBookId(matched.id);
+
+    const matchedLocal = findBookByShareParam(library, pendingId);
+    if (matchedLocal) {
+      setSelectedBookId(matchedLocal.id);
       setIsSummaryExpanded(true);
       setIsPreviewOpen(false);
       pendingSharedBookRef.current = null;
+      return;
     }
+
+    const matchedCurated = findBookByShareParam(CURATED_EXTRA_BOOKS, pendingId);
+    if (matchedCurated) {
+      const clean = sanitizeBookContent(matchedCurated);
+      setLibrary((prev) => mergeLibraries(prev, [clean]).merged);
+      setSelectedBookId(clean.id);
+      setIsSummaryExpanded(true);
+      setIsPreviewOpen(false);
+      pendingSharedBookRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    (async () => {
+      try {
+        let remoteBook = await getSharedBookByIdFromFirestore(pendingId);
+        if (!remoteBook) {
+          const res = await fetch(`/api/shared-book?id=${encodeURIComponent(pendingId)}`);
+          if (res.ok) {
+            const data = await res.json();
+            if (data?.book) remoteBook = data.book as Book;
+          }
+        }
+        if (!cancelled && remoteBook && pendingSharedBookRef.current === pendingId) {
+          const clean = sanitizeBookContent(remoteBook);
+          setLibrary((prev) => mergeLibraries(prev, [clean]).merged);
+          setSelectedBookId(clean.id);
+          setIsSummaryExpanded(true);
+          setIsPreviewOpen(false);
+          pendingSharedBookRef.current = null;
+        }
+      } catch {
+        // leave pending until user opens or Firestore syncs
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [library]);
 
   // Filtered books (always order unread books upwards and read books downwards)
@@ -441,8 +515,9 @@ export default function App() {
     return [...unread, ...completed];
   }, [library, readStatusMap, filterMode, searchQuery]);
 
-  // Background upgrade for any previously user-added books needing 15-20 min enrichment, unique examples, or knockoff cleanup
+  // Background upgrade for any previously user-added books needing deep enrichment, unique examples, or alias cleanup
   useEffect(() => {
+    if (!isAuthReady) return;
     const defaultIds = new Set(DEFAULT_BOOKS.map((b) => b.id));
     const userScope = authUser?.uid || 'guest';
     const candidatesToUpgrade = library.filter(
@@ -458,12 +533,14 @@ export default function App() {
     let cancelled = false;
     (async () => {
       try {
+        const sharedCatalog = await fetchSharedBooksCatalogFromFirestore().catch(() => []);
+        const canonicalPool = [...CURATED_EXTRA_BOOKS, ...sharedCatalog];
         const localUpgraded: Book[] = [];
         const remainingForServer: Book[] = [];
         const idReplacements = new Map<string, string>();
 
         for (const candidate of candidatesToUpgrade) {
-          const canonical = findCanonicalBookMatch(candidate, CURATED_EXTRA_BOOKS);
+          const canonical = findCanonicalBookMatch(candidate, canonicalPool);
           if (canonical) {
             const isCorruptAlias = isCorruptedBookAlias(candidate) === 'subtle-art';
             const canonicalId = canonical.id || slugifyBookId(canonical.title);
@@ -517,10 +594,12 @@ export default function App() {
 
         const upgradeById = new Map(upgradedList.map((b) => [b.id, b]));
         setLibrary((prev) => {
-          const mapped = prev.map((b) => {
-            const replacedId = idReplacements.get(b.id);
-            return upgradeById.get(replacedId || b.id) || b;
-          });
+          const mapped = prev
+            .map((b) => {
+              const replacedId = idReplacements.get(b.id);
+              return upgradeById.get(replacedId || b.id) || (replacedId ? null : b);
+            })
+            .filter((b): b is Book => b !== null);
           const { merged } = mergeLibraries(DEFAULT_BOOKS, mapped);
           saveStoredLibrary(merged);
           return merged;
@@ -531,10 +610,28 @@ export default function App() {
           setSelectedBookId(replacedSelectedId);
         }
 
+        const cleanCommunityBooks = upgradedList.filter(
+          (b) => !defaultIds.has(b.id) && !needsBookEnrichment(b) && countBookWords(b) >= 1150
+        );
+        if (cleanCommunityBooks.length > 0) {
+          void fetch('/api/sync-library', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ books: cleanCommunityBooks }),
+          }).catch(() => {});
+        }
+
         if (authUser) {
+          const oldIdsToDelete = Array.from(idReplacements.keys());
+          if (oldIdsToDelete.length > 0) {
+            void deleteUserBookDocsFromFirestore(authUser.uid, oldIdsToDelete).catch(() => {});
+          }
           void updateUserBooksInFirestore(authUser.uid, upgradedList).catch((err) => {
             console.error('Failed to sync upgraded books:', err);
           });
+          if (cleanCommunityBooks.length > 0) {
+            void saveSharedBooksToFirestore(cleanCommunityBooks).catch(() => {});
+          }
         }
       } catch (err) {
         console.error('Background book enrichment skipped:', err);
@@ -544,7 +641,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [library, authUser, selectedBookId]);
+  }, [library, authUser, isAuthReady, selectedBookId]);
 
   const activeBook = useMemo(() => {
     return library.find((b) => b.id === selectedBookId) || filteredBooks[0] || library[0] || null;
@@ -601,6 +698,14 @@ export default function App() {
     specificTitle?: string,
     specificAuthor?: string
   ) => {
+    const cleanedSpecificTitle = specificTitle?.trim();
+    if (cleanedSpecificTitle && isTitleInLibrary(cleanedSpecificTitle, library)) {
+      const dupMsg = `"${cleanedSpecificTitle}" is already in your library.`;
+      showToast(dupMsg, true, 5000);
+      showInlineAddFeedback({ type: 'error', message: dupMsg }, 6000);
+      return;
+    }
+
     // Re-evaluate midnight reset cleanly right at click time
     const currentDateKey = getLocalDateKey();
     if (currentDateKey !== localDateKey) {
@@ -620,7 +725,7 @@ export default function App() {
       return;
     }
 
-    const requestedCount = specificTitle
+    const requestedCount = cleanedSpecificTitle
       ? 1
       : Math.max(1, Math.min(DAILY_BOOK_ADD_LIMIT, Math.floor(count) || 1));
 
@@ -640,7 +745,7 @@ export default function App() {
     const newPendingItems: PendingBookDownload[] = Array.from({ length: requestedCount }, (_, idx) => ({
       tempId: `pending-${batchId}-${idx}`,
       title:
-        specificTitle ||
+        cleanedSpecificTitle ||
         (requestedCount === 1 ? 'Downloading New Book Summary' : `Downloading Book ${idx + 1}`),
       author: specificAuthor || undefined,
       progress: 6,
@@ -651,8 +756,8 @@ export default function App() {
     setPendingDownloads((prev) => [...prev, ...newPendingItems]);
     setIsSummaryExpanded(false);
 
-    const queuedToast = specificTitle
-      ? `Book added! "${specificTitle}" is downloading in your library.`
+    const queuedToast = cleanedSpecificTitle
+      ? `Book added! "${cleanedSpecificTitle}" is downloading in your library.`
       : `Added ${requestedCount} ${
           requestedCount === 1 ? 'book' : 'books'
         }! Scroll down to view the download progress.`;
@@ -715,8 +820,16 @@ export default function App() {
       return Math.max(0, DAILY_BOOK_ADD_LIMIT - nextEffective);
     };
 
+    const defaultTitleNorms = new Set(DEFAULT_BOOKS.map((b) => normalizeTitle(b.title)));
+
     const applyAddedBooks = (rawAddedBooks: Book[], serverTotalToday?: number) => {
-      const addedBooks = rawAddedBooks.map((b) => sanitizeBookContent(b));
+      const addedBooks = rawAddedBooks.map((b, idx) =>
+        sanitizeBookContent({
+          ...b,
+          day: library.length + idx + 1,
+          date: b.date || new Date().toISOString().split('T')[0],
+        })
+      );
 
       setLibrary((prev) => {
         const next = [...prev];
@@ -734,10 +847,25 @@ export default function App() {
         return next;
       });
 
+      const nonStarterBooks = addedBooks.filter(
+        (b) => !defaultTitleNorms.has(normalizeTitle(b.title)) && !needsBookEnrichment(b)
+      );
+
       if (authUser) {
         void syncBooksToFirestore(authUser.uid, addedBooks).catch((err) => {
           console.error('Failed to sync newly added books:', err);
         });
+        if (nonStarterBooks.length > 0) {
+          void saveSharedBooksToFirestore(nonStarterBooks).catch(() => {});
+        }
+      }
+
+      if (nonStarterBooks.length > 0) {
+        void fetch('/api/sync-library', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ books: nonStarterBooks }),
+        }).catch(() => {});
       }
 
       const leftToday = recordAddedQuota(addedBooks.length, serverTotalToday);
@@ -758,79 +886,138 @@ export default function App() {
     const minPacingFloor = new Promise<void>((resolve) => setTimeout(resolve, 2200));
 
     try {
+      // 1. Check Shared Storage first (curated deep classics + Firestore /sharedBooks) to avoid burning AI tokens
+      const sharedPreHits: Book[] = [];
+      const existingIds = new Set(library.map((b) => b.id));
+
+      if (cleanedSpecificTitle) {
+        const canonicalDirect = findCanonicalBookMatch(
+          { title: cleanedSpecificTitle } as Book,
+          CURATED_EXTRA_BOOKS
+        );
+        if (canonicalDirect && !needsBookEnrichment(canonicalDirect)) {
+          sharedPreHits.push(
+            sanitizeBookContent({
+              ...canonicalDirect,
+              id: existingIds.has(canonicalDirect.id)
+                ? slugifyBookId(canonicalDirect.title)
+                : canonicalDirect.id,
+            })
+          );
+        } else {
+          const firestoreSharedHit = await findSharedBookInFirestore(cleanedSpecificTitle).catch(
+            () => null
+          );
+          if (firestoreSharedHit && !needsBookEnrichment(firestoreSharedHit)) {
+            sharedPreHits.push(sanitizeBookContent(firestoreSharedHit));
+          }
+        }
+      } else {
+        const firestoreCatalog = await fetchSharedBooksCatalogFromFirestore().catch(() => []);
+        for (const cached of firestoreCatalog) {
+          if (sharedPreHits.length >= requestedCount) break;
+          if (
+            !isTitleInLibrary(cached.title, library) &&
+            !isTitleInLibrary(cached.title, sharedPreHits) &&
+            !defaultTitleNorms.has(normalizeTitle(cached.title))
+          ) {
+            sharedPreHits.push(sanitizeBookContent(cached));
+          }
+        }
+      }
+
+      if (sharedPreHits.length >= requestedCount) {
+        await minPacingFloor;
+        await finishBatchSmoothly();
+        applyAddedBooks(sharedPreHits.slice(0, requestedCount));
+        return;
+      }
+
+      const remainingForServerCount = Math.max(0, requestedCount - sharedPreHits.length);
+      const effectiveExistingTitles = [...library, ...sharedPreHits].map((b) => b.title);
+
       let handledByServer = false;
 
-      try {
-        const [res] = await Promise.all([
-          fetch('/api/auto-add-books', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              count: requestedCount,
-              specificTitle,
-              author: specificAuthor,
-              userId: quotaUserKey,
-              dateKey: currentDateKey,
+      if (remainingForServerCount > 0) {
+        try {
+          const [res] = await Promise.all([
+            fetch('/api/auto-add-books', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                count: remainingForServerCount,
+                specificTitle: cleanedSpecificTitle,
+                author: specificAuthor,
+                userId: quotaUserKey,
+                dateKey: currentDateKey,
+                existingTitles: effectiveExistingTitles,
+              }),
             }),
-          }),
-          minPacingFloor,
-        ]);
+            minPacingFloor,
+          ]);
 
-        const contentType = res.headers.get('content-type') || '';
-        if (contentType.includes('application/json')) {
-          const data = await res.json();
-          if (res.ok) {
-            handledByServer = true;
-            if (data.addedBooks && data.addedBooks.length > 0) {
-              await finishBatchSmoothly();
-              applyAddedBooks(data.addedBooks, data.dailyAddedCount);
-            } else {
-              clearBatchPending();
-              showToast('No new books found to add.', false, 4500);
-              showInlineAddFeedback({ type: 'error', message: 'No new books found to add.' }, 5000);
+          const contentType = res.headers.get('content-type') || '';
+          if (contentType.includes('application/json')) {
+            const data = await res.json();
+            if (res.ok) {
+              handledByServer = true;
+              const combinedAdded = [...sharedPreHits, ...(data.addedBooks || [])];
+              if (combinedAdded.length > 0) {
+                await finishBatchSmoothly();
+                applyAddedBooks(combinedAdded, data.dailyAddedCount);
+              } else {
+                clearBatchPending();
+                showToast('No new books found to add.', false, 4500);
+                showInlineAddFeedback({ type: 'error', message: 'No new books found to add.' }, 5000);
+              }
+              return;
             }
-            return;
-          }
 
-          clearBatchPending();
-          if (res.status === 429 || data.limitReached) {
-            if (typeof data.dailyAddedCount === 'number') {
-              setLocalDailyAddedCount(quotaUserKey, data.dailyAddedCount, currentDateKey);
-              setDailyAddedCount(data.dailyAddedCount);
+            clearBatchPending();
+            if (res.status === 429 || data.limitReached) {
+              if (typeof data.dailyAddedCount === 'number') {
+                setLocalDailyAddedCount(quotaUserKey, data.dailyAddedCount, currentDateKey);
+                setDailyAddedCount(data.dailyAddedCount);
+              }
+              const limitMsg =
+                "You have reached today's limit of 5 book additions. Your limit resets after midnight (12:00 AM).";
+              showToast(limitMsg, true, 6000);
+              showInlineAddFeedback({ type: 'limit', message: limitMsg }, 7000);
+              return;
             }
-            const limitMsg =
-              "You have reached today's limit of 5 book additions. Your limit resets after midnight (12:00 AM).";
-            showToast(limitMsg, true, 6000);
-            showInlineAddFeedback({ type: 'limit', message: limitMsg }, 7000);
-            return;
-          }
 
-          if (res.status === 400 && typeof data.error === 'string' && data.error.includes('already in')) {
-            showToast(data.error, true, 5000);
-            showInlineAddFeedback({ type: 'error', message: data.error }, 6000);
-            return;
-          }
+            if (res.status === 400 && typeof data.error === 'string' && data.error.includes('already in')) {
+              showToast(data.error, true, 5000);
+              showInlineAddFeedback({ type: 'error', message: data.error }, 6000);
+              return;
+            }
 
-          if (res.status >= 500) {
-            console.error('Server add-book error status:', res.status, data?.error);
+            if (res.status >= 500) {
+              console.error('Server add-book error status:', res.status, data?.error);
+              showToast(GENERIC_ADD_BOOK_ERROR, true, 5000);
+              showInlineAddFeedback({ type: 'error', message: GENERIC_ADD_BOOK_ERROR }, 6000);
+              return;
+            }
+          } else if (!res.ok) {
+            clearBatchPending();
+            console.error('Unexpected response status when adding books:', res.status);
             showToast(GENERIC_ADD_BOOK_ERROR, true, 5000);
             showInlineAddFeedback({ type: 'error', message: GENERIC_ADD_BOOK_ERROR }, 6000);
             return;
           }
-        } else if (!res.ok) {
-          clearBatchPending();
-          console.error('Unexpected response status when adding books:', res.status);
-          showToast(GENERIC_ADD_BOOK_ERROR, true, 5000);
-          showInlineAddFeedback({ type: 'error', message: GENERIC_ADD_BOOK_ERROR }, 6000);
-          return;
+        } catch {
+          // Server unreachable (e.g. static deployment) — continue to free Open Library/Wikipedia APIs
         }
-      } catch {
-        // Server unreachable (e.g. static deployment) — continue to free Open Library/Wikipedia APIs
       }
 
       if (!handledByServer) {
         const [clientResult] = await Promise.all([
-          addBooksOnClientViaFreeApis(requestedCount, specificTitle, library, specificAuthor),
+          addBooksOnClientViaFreeApis(
+            remainingForServerCount,
+            cleanedSpecificTitle,
+            [...library, ...sharedPreHits],
+            specificAuthor
+          ),
           minPacingFloor,
         ]);
         if (clientResult.error) {
@@ -841,14 +1028,10 @@ export default function App() {
           showInlineAddFeedback({ type: 'error', message: safeMsg }, 6000);
           return;
         }
-        if (clientResult.addedBooks.length > 0) {
+        const combinedAdded = [...sharedPreHits, ...clientResult.addedBooks];
+        if (combinedAdded.length > 0) {
           await finishBatchSmoothly();
-          applyAddedBooks(clientResult.addedBooks);
-          void fetch('/api/sync-library', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ books: clientResult.addedBooks }),
-          }).catch(() => {});
+          applyAddedBooks(combinedAdded);
         } else {
           clearBatchPending();
           showToast(GENERIC_ADD_BOOK_ERROR, true, 5000);

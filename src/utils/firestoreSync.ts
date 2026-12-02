@@ -13,6 +13,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  limit,
   onSnapshot,
   query,
   runTransaction,
@@ -27,12 +28,14 @@ import { auth, db, handleFirestoreError, OperationType } from '../firebase';
 import { Book, BookCategory } from '../types';
 import { ReadRecord, ReadStatusMap } from './readingStorage';
 import {
+  CURRENT_BOOK_QUALITY_VERSION,
   findCanonicalBookMatch,
   isBookRicher,
   isCorruptedBookAlias,
   needsBookEnrichment,
+  normalizeTitle,
 } from './libraryStorage';
-import { hasProseHyphens, sanitizeBookContent } from './textSanitizer';
+import { countBookWords, hasProseHyphens, sanitizeBookContent } from './textSanitizer';
 
 export interface UserProfileData {
   uid: string;
@@ -81,6 +84,39 @@ function clampCategory(cat: string | undefined): BookCategory {
     return cat as BookCategory;
   }
   return 'Self-Growth';
+}
+
+function firestoreDataToBook(docId: string, data: Record<string, any>): Book {
+  return {
+    id: data.bookId || docId,
+    day: Number(data.day) || 1,
+    date: data.date || new Date().toISOString().split('T')[0],
+    title: data.title || '',
+    subtitle: data.subtitle || '',
+    author: data.author || '',
+    category: clampCategory(data.category),
+    year: Number(data.year) || 2020,
+    readingTimeMin: Number(data.readingTimeMin) || 16,
+    qualificationRationale: data.qualificationRationale || '',
+    thesis: data.thesis || '',
+    conflictNote: data.conflictNote || '',
+    sourcesChecked: Array.isArray(data.sourcesChecked) ? data.sourcesChecked : [],
+    structure: Array.isArray(data.structure) ? data.structure : [],
+    keyInsights: Array.isArray(data.keyInsights) ? data.keyInsights : [],
+    dailyImplementation: Array.isArray(data.dailyImplementation)
+      ? data.dailyImplementation
+      : [],
+    strengthWeakness: data.strengthWeakness || '',
+  };
+}
+
+function sanitizeBookSlugForShared(rawTitleOrId: string): string {
+  const cleaned = (rawTitleOrId || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/(^-|-$)/g, '')
+    .slice(0, 128);
+  return cleaned || 'book-item';
 }
 
 function toFirestoreBookDoc(uid: string, rawBook: Book, includeCreatedAt: boolean) {
@@ -145,6 +181,74 @@ function toFirestoreBookDoc(uid: string, rawBook: Book, includeCreatedAt: boolea
   };
 
   if (includeCreatedAt) {
+    payload.createdAt = serverTimestamp();
+  }
+
+  return payload;
+}
+
+function toSharedFirestoreBookDoc(
+  rawBook: Book,
+  qualityVersion: number,
+  includeImmutableCreateFields: boolean
+): Record<string, unknown> {
+  const book = sanitizeBookContent(rawBook);
+  const safeId = sanitizeBookId(book.id || sanitizeBookSlugForShared(book.title));
+  const norm = clampStr(normalizeTitle(book.title), 300, 'book');
+
+  const sources = (book.sourcesChecked || [])
+    .filter((s) => typeof s === 'string' && s.trim().length > 0)
+    .slice(0, 25)
+    .map((s) => clampStr(s, 500));
+
+  const structure = (book.structure || [])
+    .slice(0, 100)
+    .map((part, idx) => ({
+      partNumber: Number(part.partNumber) || idx + 1,
+      partTitle: clampStr(part.partTitle, 400, `Part ${idx + 1}`),
+      keyIdea: clampStr(part.keyIdea, 25000, 'Key idea summary.'),
+      realLifeExample: clampStr(part.realLifeExample, 5000, ''),
+      whyItMatters: clampStr(part.whyItMatters, 5000, ''),
+    }));
+
+  const insights = (book.keyInsights || [])
+    .filter((i) => typeof i === 'string' && i.trim().length > 0)
+    .slice(0, 100)
+    .map((i) => clampStr(i, 2000));
+
+  const daily = (book.dailyImplementation || [])
+    .filter((d) => typeof d === 'string' && d.trim().length > 0)
+    .slice(0, 100)
+    .map((d) => clampStr(d, 2000));
+
+  const words = countBookWords(book);
+  const computedReadingTime = Math.min(
+    120,
+    Math.max(15, Number(book.readingTimeMin) || Math.round(words / 100) || 16)
+  );
+
+  const payload: Record<string, unknown> = {
+    normalizedTitle: norm,
+    title: clampStr(book.title, 300, 'Untitled Book'),
+    subtitle: clampStr(book.subtitle, 300, ''),
+    author: clampStr(book.author, 200, 'Author'),
+    category: clampCategory(book.category),
+    year: Math.min(2100, Math.max(1400, Number(book.year) || new Date().getFullYear())),
+    readingTimeMin: computedReadingTime,
+    qualificationRationale: clampStr(book.qualificationRationale, 10000, 'Recommended classic.'),
+    thesis: clampStr(book.thesis, 10000, 'Core summary.'),
+    conflictNote: clampStr(book.conflictNote, 10000, ''),
+    sourcesChecked: sources,
+    structure,
+    keyInsights: insights,
+    dailyImplementation: daily,
+    strengthWeakness: clampStr(book.strengthWeakness, 20000, ''),
+    qualityVersion: Math.min(1000, Math.max(1, qualityVersion)),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (includeImmutableCreateFields) {
+    payload.bookId = safeId;
     payload.createdAt = serverTimestamp();
   }
 
@@ -498,6 +602,119 @@ export async function seedDefaultBooksIfEmpty(uid: string, starterBooks: Book[])
 }
 
 /**
+ * Saves high-quality non-starter books into the shared community catalog
+ * (`/sharedBooks/{bookId}`) so subsequent users receive them instantly without burning tokens.
+ */
+export async function saveSharedBooksToFirestore(books: Book[]): Promise<void> {
+  if (!auth.currentUser || !Array.isArray(books) || books.length === 0) return;
+
+  for (const raw of books) {
+    try {
+      if (!raw || !raw.title) continue;
+      if (isCorruptedBookAlias(raw) === 'subtle-art') continue;
+      const clean = sanitizeBookContent(raw);
+      if (needsBookEnrichment(clean)) continue;
+      const norm = normalizeTitle(clean.title);
+      if (norm.length < 2) continue;
+      if ((clean.structure?.length || 0) < 8 || (clean.keyInsights?.length || 0) < 6) continue;
+
+      const safeId = sanitizeBookId(clean.id || sanitizeBookSlugForShared(clean.title));
+      const sharedRef = doc(db, 'sharedBooks', safeId);
+      const snap = await getDoc(sharedRef).catch(() => null);
+
+      if (!snap || !snap.exists()) {
+        const createDoc = toSharedFirestoreBookDoc(
+          { ...clean, id: safeId },
+          CURRENT_BOOK_QUALITY_VERSION,
+          true
+        );
+        await setDoc(sharedRef, createDoc);
+      } else {
+        const existingData = snap.data() || {};
+        const existingBook = firestoreDataToBook(safeId, existingData);
+        const existingQv = Number(existingData.qualityVersion) || 1;
+        if (needsBookEnrichment(existingBook) || isBookRicher(clean, existingBook)) {
+          const nextQv = Math.max(existingQv, CURRENT_BOOK_QUALITY_VERSION);
+          const mutableDoc = toSharedFirestoreBookDoc({ ...clean, id: safeId }, nextQv, false);
+          await updateDoc(sharedRef, mutableDoc);
+        }
+      }
+    } catch {
+      // Non-fatal: isolate failures per shared catalog doc
+    }
+  }
+}
+
+export async function fetchSharedBooksCatalogFromFirestore(): Promise<Book[]> {
+  if (!auth.currentUser) return [];
+  try {
+    const q = query(
+      collection(db, 'sharedBooks'),
+      where('qualityVersion', '>=', 1),
+      limit(200)
+    );
+    const snap = await getDocs(q);
+    const results: Book[] = [];
+    for (const d of snap.docs) {
+      const book = firestoreDataToBook(d.id, d.data());
+      if (isCorruptedBookAlias(book) === 'subtle-art') continue;
+      if (needsBookEnrichment(book)) continue;
+      results.push(book);
+    }
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+export async function getSharedBookByIdFromFirestore(rawBookId: string): Promise<Book | null> {
+  const trimmed = (rawBookId || '').trim();
+  if (!trimmed) return null;
+  const safeId = sanitizeBookId(trimmed);
+  try {
+    const snap = await getDoc(doc(db, 'sharedBooks', safeId));
+    if (!snap.exists()) return null;
+    const book = firestoreDataToBook(snap.id, snap.data());
+    if (isCorruptedBookAlias(book) === 'subtle-art') return null;
+    return book;
+  } catch {
+    return null;
+  }
+}
+
+export async function findSharedBookInFirestore(rawTitle: string): Promise<Book | null> {
+  const nt = normalizeTitle(rawTitle);
+  if (!nt) return null;
+
+  // Fast direct document read works for both guests and signed-in accounts
+  const directSlug = sanitizeBookSlugForShared(rawTitle);
+  const directHit = await getSharedBookByIdFromFirestore(directSlug);
+  if (directHit && !needsBookEnrichment(directHit)) {
+    return directHit;
+  }
+
+  const catalog = await fetchSharedBooksCatalogFromFirestore();
+  return (
+    catalog.find((b) => {
+      const nb = normalizeTitle(b.title);
+      if (!nb) return false;
+      return nb === nt || (nt.length > 5 && nb.length > 5 && (nb.includes(nt) || nt.includes(nb)));
+    }) || null
+  );
+}
+
+export async function deleteUserBookDocsFromFirestore(
+  uid: string,
+  bookIds: string[]
+): Promise<void> {
+  if (!uid || !bookIds.length) return;
+  for (const rawId of bookIds) {
+    const safeId = sanitizeBookId(rawId);
+    await deleteDoc(doc(db, 'users', uid, 'books', safeId)).catch(() => {});
+  }
+}
+
+/**
  * Upgrades already-seeded starter books, upgrades outdated curated books, and
  * repairs any corrupted/knockoff entries in a user's Firestore library.
  */
@@ -515,33 +732,18 @@ export async function refreshStarterBooksInFirestore(
     handleFirestoreError(err, OperationType.LIST, colPath);
   }
 
-  const allCanonical: Book[] = [...starterBooks, ...curatedBooks];
+  const sharedCatalog = await fetchSharedBooksCatalogFromFirestore().catch(() => []);
+  const allCanonical: Book[] = [...starterBooks, ...curatedBooks, ...sharedCatalog];
+  const starterNorms = new Set(starterBooks.map((s) => normalizeTitle(s.title)));
   const existingDocIds = new Set(existingSnap.docs.map((d) => d.id));
   const docsToUpdate: Array<{ docId: string; replacement: Book }> = [];
   const docsToCreate: Array<{ docId: string; book: Book }> = [];
   const corruptedDocIdsToDelete: Array<{ oldDocId: string; replacementId: string }> = [];
+  const validPost20ForShared: Book[] = [];
 
   for (const snapDoc of existingSnap.docs) {
     const data = snapDoc.data();
-    const existingBook: Book = {
-      id: data.bookId || snapDoc.id,
-      day: Number(data.day) || 1,
-      date: data.date || '',
-      title: data.title || '',
-      subtitle: data.subtitle || '',
-      author: data.author || '',
-      category: clampCategory(data.category),
-      year: Number(data.year) || 2020,
-      readingTimeMin: Number(data.readingTimeMin) || 8,
-      qualificationRationale: data.qualificationRationale || '',
-      thesis: data.thesis || '',
-      conflictNote: data.conflictNote || '',
-      sourcesChecked: Array.isArray(data.sourcesChecked) ? data.sourcesChecked : [],
-      structure: Array.isArray(data.structure) ? data.structure : [],
-      keyInsights: Array.isArray(data.keyInsights) ? data.keyInsights : [],
-      dailyImplementation: Array.isArray(data.dailyImplementation) ? data.dailyImplementation : [],
-      strengthWeakness: data.strengthWeakness || '',
-    };
+    const existingBook = firestoreDataToBook(snapDoc.id, data);
 
     const canonical = findCanonicalBookMatch(existingBook, allCanonical);
     const alias = isCorruptedBookAlias(existingBook);
@@ -577,10 +779,25 @@ export async function refreshStarterBooksInFirestore(
           date: existingBook.date || canonical.date || new Date().toISOString().split('T')[0],
         });
         docsToUpdate.push({ docId: snapDoc.id, replacement });
+        if (!starterNorms.has(normalizeTitle(replacement.title)) && !needsBookEnrichment(replacement)) {
+          validPost20ForShared.push(replacement);
+        }
+      } else if (!starterNorms.has(normalizeTitle(existingBook.title)) && !needsBookEnrichment(existingBook)) {
+        validPost20ForShared.push(existingBook);
       }
-    } else if (hasProseHyphens(existingBook)) {
-      docsToUpdate.push({ docId: snapDoc.id, replacement: sanitizeBookContent(existingBook) });
+    } else {
+      const cleanExisting = hasProseHyphens(existingBook) ? sanitizeBookContent(existingBook) : existingBook;
+      if (hasProseHyphens(existingBook)) {
+        docsToUpdate.push({ docId: snapDoc.id, replacement: cleanExisting });
+      }
+      if (!starterNorms.has(normalizeTitle(cleanExisting.title)) && !needsBookEnrichment(cleanExisting)) {
+        validPost20ForShared.push(cleanExisting);
+      }
     }
+  }
+
+  if (validPost20ForShared.length > 0) {
+    void saveSharedBooksToFirestore(validPost20ForShared).catch(() => {});
   }
 
   if (
@@ -590,6 +807,19 @@ export async function refreshStarterBooksInFirestore(
   ) {
     return;
   }
+
+  const commitIndividually = async () => {
+    for (const { docId, replacement } of docsToUpdate) {
+      const { uid: _u, bookId: _b, ...mutableFields } = toFirestoreBookDoc(uid, replacement, false);
+      await updateDoc(doc(db, 'users', uid, 'books', docId), mutableFields).catch(() => {});
+    }
+    for (const { docId, book } of docsToCreate) {
+      await setDoc(doc(db, 'users', uid, 'books', docId), toFirestoreBookDoc(uid, book, true)).catch(() => {});
+    }
+    for (const { oldDocId } of corruptedDocIdsToDelete) {
+      await deleteDoc(doc(db, 'users', uid, 'books', oldDocId)).catch(() => {});
+    }
+  };
 
   try {
     const batch = writeBatch(db);
@@ -615,7 +845,11 @@ export async function refreshStarterBooksInFirestore(
     }
 
     if (opCount > 0) {
-      await batch.commit();
+      try {
+        await batch.commit();
+      } catch {
+        await commitIndividually();
+      }
     }
 
     // Migrate readProgress if user had marked the corrupted doc read

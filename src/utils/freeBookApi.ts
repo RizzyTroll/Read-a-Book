@@ -49,6 +49,19 @@ const CURATED_FALLBACK_POOL: Array<{
   { title: 'Grit', author: 'Angela Duckworth', category: 'Self-Growth' },
   { title: 'Measure What Matters', author: 'John Doerr', category: 'Management' },
   { title: 'The Subtle Art of Not Giving a F*ck', author: 'Mark Manson', category: 'Personal Development' },
+  { title: 'The 48 Laws of Power', author: 'Robert Greene', category: 'Personal Development' },
+  { title: 'How to Win Friends and Influence People', author: 'Dale Carnegie', category: 'Personal Development' },
+  { title: 'Rich Dad Poor Dad', author: 'Robert T. Kiyosaki', category: 'Finance' },
+  { title: 'The Richest Man in Babylon', author: 'George S. Clason', category: 'Finance' },
+  { title: 'The One Thing', author: 'Gary Keller & Jay Papasan', category: 'Self-Growth' },
+  { title: 'Outliers', author: 'Malcolm Gladwell', category: 'Business' },
+  { title: 'The 4-Hour Workweek', author: 'Timothy Ferriss', category: 'Entrepreneurship' },
+  { title: '38 Letters from J.D. Rockefeller to His Son', author: 'John D. Rockefeller', category: 'Finance' },
+  { title: '12 Rules for Life', author: 'Jordan B. Peterson', category: 'Self-Growth' },
+  { title: 'Think and Grow Rich', author: 'Napoleon Hill', category: 'Finance' },
+  { title: "Can't Hurt Me", author: 'David Goggins', category: 'Self-Growth' },
+  { title: 'The Courage to Be Disliked', author: 'Ichiro Kishimi & Fumitake Koga', category: 'Self-Growth' },
+  { title: 'The Compound Effect', author: 'Darren Hardy', category: 'Self-Growth' },
 ];
 
 const SUBJECT_CATEGORY_MAP: Array<{ subject: string; category: BookCategory }> = [
@@ -385,7 +398,11 @@ export async function buildBookViaFreeApis(
   const curatedMatch = CURATED_EXTRA_BOOKS.find((b) => {
     const nb = normTitle(b.title);
     if (nb === targetNorm) return true;
-    if (targetNorm.includes('50fcksoffcourse') || targetNorm.includes('subtleart')) {
+    if (
+      targetNorm.includes('50fck') ||
+      targetNorm.includes('50fuck') ||
+      targetNorm.includes('subtleart')
+    ) {
       return nb.includes('subtleartofnotgivingaf');
     }
     if (targetNorm.includes('38letters') && targetNorm.includes('rockefeller')) {
@@ -397,7 +414,9 @@ export async function buildBookViaFreeApis(
   if (curatedMatch) {
     const cloned = sanitizeBookContent({
       ...curatedMatch,
-      id: makeUniqueBookId(curatedMatch.title, existingIds),
+      id: curatedMatch.id && !existingIds.has(curatedMatch.id)
+        ? curatedMatch.id
+        : makeUniqueBookId(curatedMatch.title, existingIds),
       day: Math.min(5000, Math.max(1, dayNumber)),
       date: new Date().toISOString().split('T')[0],
       researchedAt: new Date().toISOString(),
@@ -405,7 +424,7 @@ export async function buildBookViaFreeApis(
     const wordCount = countBookWords(cloned);
     cloned.readingTimeMin = Math.max(
       15,
-      Math.min(25, Math.max(Number(cloned.readingTimeMin) || 16, Math.round(wordCount / 100)))
+      Math.min(30, Math.max(Number(cloned.readingTimeMin) || 16, Math.round(wordCount / 100)))
     );
     return cloned;
   }
@@ -463,7 +482,7 @@ export async function buildBookViaFreeApis(
   ];
 
   if (wikiSections.length >= 2) {
-    wikiSections.slice(0, 6).forEach((sec, idx) => {
+    wikiSections.slice(0, 16).forEach((sec, idx) => {
       const topic = sec.title.toLowerCase();
       structure.push({
         partNumber: idx + 1,
@@ -488,8 +507,8 @@ export async function buildBookViaFreeApis(
       });
     }
   } else if (sentences.length >= 3) {
-    const sentencesPerPart = sentences.length > 14 ? 3 : 2;
-    const partCount = Math.min(6, Math.max(3, Math.ceil(sentences.length / sentencesPerPart)));
+    const sentencesPerPart = sentences.length > 18 ? 3 : 2;
+    const partCount = Math.min(12, Math.max(3, Math.ceil(sentences.length / sentencesPerPart)));
     const stageTitles = [
       'Core Perspective',
       'Understanding Key Patterns',
@@ -497,6 +516,10 @@ export async function buildBookViaFreeApis(
       'Everyday Habits and Choices',
       'Common Mistakes to Avoid',
       'Long Term Strategy',
+      'Building Steady Habits',
+      'Decision Checklists',
+      'Team and Social Context',
+      'Lasting Application',
     ];
     for (let i = 0; i < partCount; i++) {
       const start = i * sentencesPerPart;
@@ -574,10 +597,25 @@ export async function buildBookViaFreeApis(
         'Committing calmly to twenty steady pages or thirty focused practice minutes five days weekly beats occasional stressful weekend marathons.',
       whyItMatters: 'Patient consistency turns ordinary daily effort into remarkable long term outcomes.',
     },
+    {
+      partTitle: 'Avoiding Overcomplication and Choosing Practical First Steps',
+      keyIdea: `People often hesitate starting because big goals look tangled and intimidating. ${research.author} ideas work cleanest when stripped back onto simple starter actions you test immediately this Tuesday morning without fancy supplies or waiting for flawless conditions.`,
+      realLifeExample:
+        'Setting one quiet twenty minute uninterrupted starter block tomorrow morning rather than buying expensive planners first builds real immediate proof.',
+      whyItMatters: 'Simple humble action beats elaborate delayed planning every time.',
+    },
+    {
+      partTitle: 'Sustaining Progress Through Weekly Self Audits',
+      keyIdea:
+        'Lasting growth fades quietly without light regular maintenance. Setting aside fifteen gentle unhurried minutes weekly to notice wins, spot subtle old habits creeping back, and recommit calmly keeps core insights alive month after smooth month.',
+      realLifeExample:
+        'Keeping a light three bullet Sunday evening reflection journal reviewing energy, calm focus, and honest next steps.',
+      whyItMatters: 'Periodic calm reflections protect steady lifelong transformation effortlessly.',
+    },
   ];
 
   for (const ext of foundationalExtensions) {
-    if (structure.length >= 8) break;
+    if (structure.length >= 10) break;
     const isDuplicateExample = structure.some(
       (existing) => existing.realLifeExample?.toLowerCase() === ext.realLifeExample.toLowerCase()
     );
@@ -613,9 +651,11 @@ export async function buildBookViaFreeApis(
     'Keeping healthy margins of time and cash stops ordinary delays from creating costly panic.',
     'Patient steady execution across months multiplies quiet results nobody notices overnight.',
     'Focusing deeply on fewer worthy priorities brings both calmer peace and stronger real outcomes.',
+    'Honest weekly feedback keeps core lessons alive even when schedules turn intense.',
+    'Simple practical action steps tested immediately always outperform waiting passively for inspiration.',
   ];
   for (const insight of extraInsights) {
-    if (keyInsights.length >= 8) break;
+    if (keyInsights.length >= 10) break;
     addUniqueInsight(insight);
   }
 

@@ -254,9 +254,128 @@
         }
       },
       "required": ["uid", "dateKey", "count", "updatedAt"]
+    },
+    "SharedBook": {
+      "title": "SharedBook",
+      "description": "Shared catalog of generated book summaries beyond the 20 starter books so multiple users reuse existing summaries without repeating token generation.",
+      "type": "object",
+      "properties": {
+        "bookId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "normalizedTitle": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 300
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "subtitle": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 300
+        },
+        "author": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Self-Growth",
+            "Investing",
+            "Personal Development",
+            "Business",
+            "Entrepreneurship",
+            "Finance",
+            "Management"
+          ]
+        },
+        "year": {
+          "type": "number"
+        },
+        "readingTimeMin": {
+          "type": "number"
+        },
+        "qualificationRationale": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10000
+        },
+        "thesis": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10000
+        },
+        "conflictNote": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 10000
+        },
+        "sourcesChecked": {
+          "type": "array"
+        },
+        "structure": {
+          "type": "array"
+        },
+        "keyInsights": {
+          "type": "array"
+        },
+        "dailyImplementation": {
+          "type": "array"
+        },
+        "strengthWeakness": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 20000
+        },
+        "qualityVersion": {
+          "type": "number"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "bookId",
+        "normalizedTitle",
+        "title",
+        "subtitle",
+        "author",
+        "category",
+        "year",
+        "readingTimeMin",
+        "qualificationRationale",
+        "thesis",
+        "conflictNote",
+        "sourcesChecked",
+        "structure",
+        "keyInsights",
+        "dailyImplementation",
+        "strengthWeakness",
+        "qualityVersion",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
+    "/sharedBooks/{bookId}": {
+      "schema": { "$ref": "#/entities/SharedBook" },
+      "description": "Shared zero-PII community catalog of deep book summaries beyond the 20 starter books."
+    },
     "/usernames/{username}": {
       "schema": { "$ref": "#/entities/UsernameClaim" },
       "description": "Publicly checkable (single-doc get only, list forbidden) unique username lock with zero PII."

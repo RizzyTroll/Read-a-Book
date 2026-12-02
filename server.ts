@@ -210,6 +210,28 @@ app.get('/api/library', (_req, res) => {
   });
 });
 
+// GET /api/shared-book?id=... - Resolve shared book deep link across starter, curated, and shared cache
+app.get('/api/shared-book', (req, res) => {
+  const rawId = String(req.query.id || '').trim();
+  if (!rawId) {
+    return res.status(404).json({ error: 'Book not found.' });
+  }
+  const library = readLibrary();
+  const pool = [...library, ...(defaultStarterBooks as any[]), ...(curatedExtraBooks as any[])];
+  const lower = rawId.toLowerCase();
+  const norm = normalizeBookTitle(rawId);
+
+  const match =
+    pool.find((b: any) => String(b.id || '').toLowerCase() === lower) ||
+    (/^\d+$/.test(rawId) ? pool.find((b: any) => Number(b.day) === Number(rawId)) : undefined) ||
+    pool.find((b: any) => normalizeBookTitle(b.title || '') === norm);
+
+  if (!match) {
+    return res.status(404).json({ error: 'Book not found.' });
+  }
+  return res.json({ book: sanitizeBookContent(match) });
+});
+
 // POST /api/sync-library - Bidirectional permanent storage sync
 app.post('/api/sync-library', (req, res) => {
   try {
@@ -319,12 +341,18 @@ function isCorruptedBookAliasServer(book: any): 'subtle-art' | 'rockefeller-38' 
   const titleNorm = normalizeBookTitle(book.title || '');
   const subNorm = normalizeBookTitle(book.subtitle || '');
 
+  const isCleanFullSubtleArt =
+    titleNorm.includes('thesubtleartofnotgivingaf') || titleNorm.includes('subtleartofnotgivingaf');
+
   if (
-    titleNorm.includes('50fcksoffcourse') ||
-    titleNorm.includes('50fucksoffcourse') ||
-    idNorm.includes('50fcksoffcourse') ||
+    titleNorm.includes('50fck') ||
+    titleNorm.includes('50fuck') ||
+    idNorm.includes('50fck') ||
+    idNorm.includes('50fuck') ||
+    (titleNorm.includes('offcourse') && (subNorm.includes('subtleart') || titleNorm.includes('50'))) ||
     (titleNorm.includes('50') && subNorm.includes('subtleart')) ||
-    (titleNorm.includes('offcourse') && subNorm.includes('subtleart'))
+    (!isCleanFullSubtleArt && (titleNorm === 'thesubtleart' || titleNorm === 'subtleart')) ||
+    (!isCleanFullSubtleArt && idNorm === 'thesubtleart')
   ) {
     return 'subtle-art';
   }
@@ -364,16 +392,26 @@ function needsBookEnrichmentServer(book: any): boolean {
   if (hasProseHyphens(book)) return true;
 
   const parts = Array.isArray(book.structure) ? book.structure : [];
-  if (parts.length < 8 || (book.readingTimeMin || 0) < 15) return true;
+  if (parts.length < 10 || (book.readingTimeMin || 0) < 15 || countBookWords(book) < 1150) return true;
 
   const insights = Array.isArray(book.keyInsights) ? book.keyInsights : [];
-  if (insights.length < 6) return true;
+  if (insights.length < 10) return true;
+
+  const partTitles = parts.map((p: any) => (p?.partTitle || '').trim().toLowerCase()).filter(Boolean);
+  if (partTitles.length < parts.length || new Set(partTitles).size < parts.length) return true;
 
   const examples = parts.map((p: any) => (p?.realLifeExample || '').trim().toLowerCase()).filter(Boolean);
   if (examples.length < parts.length || new Set(examples).size < parts.length) return true;
 
   const whys = parts.map((p: any) => (p?.whyItMatters || '').trim().toLowerCase()).filter(Boolean);
   if (whys.length < parts.length || new Set(whys).size < Math.max(2, parts.length - 1)) return true;
+
+  const titleNorm = normalizeBookTitle(book.title || '');
+  if (titleNorm.includes('48lawsofpower')) {
+    const joined = JSON.stringify(parts);
+    if (parts.length < 16 || !joined.includes('Law 48')) return true;
+  }
+  if (titleNorm.includes('12rulesforlife') && parts.length < 12) return true;
 
   if (
     BOOK_TRIVIA_PATTERN_SERVER.test(book.title || '') ||
@@ -414,14 +452,13 @@ async function generateFreeGeminiWithTimeout(
   try {
     const config: Record<string, any> = {
       systemInstruction,
-      maxOutputTokens: expectJson ? 8192 : 2048,
     };
     if (expectJson) {
       config.responseMimeType = 'application/json';
     }
     const response = await Promise.race([
       ai.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model: 'gemini-4-hydrogen',
         contents,
         config,
       }),
@@ -648,46 +685,87 @@ function parseWikipediaSectionsServer(extract: string): Array<{ title: string; b
   return sections;
 }
 
-// Helper: Research a single book using free-tier Gemini + Open Library / Wikipedia
+function titleMatchesAnyNorm(targetNorm: string, listNorms: string[]): boolean {
+  if (!targetNorm) return false;
+  return listNorms.some(
+    (n) =>
+      n === targetNorm ||
+      (targetNorm.length > 5 && n.length > 5 && (n.includes(targetNorm) || targetNorm.includes(n)))
+  );
+}
+
+// Helper: Research a single book using shared storage first, then Gemini 4 + Open Library / Wikipedia
 async function researchBookCore(
   targetTitle: string,
   targetAuthor?: string,
   targetCategory?: string,
-  library: any[] = [],
-  skipAi = false
+  sharedLibrary: any[] = [],
+  skipAi = false,
+  userExistingTitles?: string[]
 ) {
   const normalizedInput = normalizeBookTitle(targetTitle);
-  const existing = library.find((b: any) => {
-    if (isCorruptedBookAliasServer(b) === 'subtle-art') return false;
-    const normB = normalizeBookTitle(b.title);
-    if (!normB || !normalizedInput) return false;
-    return (
-      normB === normalizedInput ||
-      (normalizedInput.length > 5 && normB.length > 5 && (normB.includes(normalizedInput) || normalizedInput.includes(normB)))
-    );
-  });
 
-  if (existing) {
-    return { isDuplicate: true, existingBook: existing };
+  if (Array.isArray(userExistingTitles)) {
+    const userNorms = userExistingTitles.map((t) => normalizeBookTitle(t)).filter(Boolean);
+    if (titleMatchesAnyNorm(normalizedInput, userNorms)) {
+      const matchedName =
+        userExistingTitles.find((t) => {
+          const nt = normalizeBookTitle(t);
+          return nt === normalizedInput || (normalizedInput.length > 5 && nt.length > 5 && (nt.includes(normalizedInput) || normalizedInput.includes(nt)));
+        }) || targetTitle;
+      return { isDuplicate: true, existingBook: { title: matchedName } };
+    }
+  } else {
+    const existing = sharedLibrary.find((b: any) => {
+      if (isCorruptedBookAliasServer(b) === 'subtle-art') return false;
+      const normB = normalizeBookTitle(b.title);
+      if (!normB || !normalizedInput) return false;
+      return (
+        normB === normalizedInput ||
+        (normalizedInput.length > 5 && normB.length > 5 && (normB.includes(normalizedInput) || normalizedInput.includes(normB)))
+      );
+    });
+    if (existing) {
+      return { isDuplicate: true, existingBook: existing };
+    }
   }
 
-  // Return our deeply researched curated edition immediately when requested (prevents API knockoffs or thin stubs)
+  // 1) Return our deeply researched curated/starter canonical edition immediately (zero token burn!)
   const canonicalPool = [...(defaultStarterBooks as any[]), ...(curatedExtraBooks as any[])];
   const directCuratedMatch = findCanonicalBookMatchServer({ title: targetTitle }, canonicalPool);
   if (directCuratedMatch) {
     const cloned = sanitizeBookContent({
       ...directCuratedMatch,
-      id: makeUniqueBookId(directCuratedMatch.title, library),
-      day: Math.min(5000, Math.max(1, library.length + 1)),
+      id: directCuratedMatch.id || makeUniqueBookId(directCuratedMatch.title, sharedLibrary),
+      day: Math.min(5000, Math.max(1, sharedLibrary.length + 1)),
       date: new Date().toISOString().split('T')[0],
       researchedAt: new Date().toISOString(),
     });
     const words = countBookWords(cloned);
     cloned.readingTimeMin = Math.max(
       15,
-      Math.min(25, Math.max(Number(cloned.readingTimeMin) || 16, Math.round(words / 100)))
+      Math.min(30, Math.max(Number(cloned.readingTimeMin) || 16, Math.round(words / 100)))
     );
-    return { isDuplicate: false, book: cloned };
+    return { isDuplicate: false, book: cloned, fromCache: true };
+  }
+
+  // 2) Reuse high-quality previously added book directly from shared server library (zero token burn!)
+  const cachedShared = sharedLibrary.find((b: any) => {
+    if (isCorruptedBookAliasServer(b) === 'subtle-art') return false;
+    const normB = normalizeBookTitle(b.title);
+    if (!normB || !normalizedInput) return false;
+    return (
+      (normB === normalizedInput ||
+        (normalizedInput.length > 5 && normB.length > 5 && (normB.includes(normalizedInput) || normalizedInput.includes(normB)))) &&
+      !needsBookEnrichmentServer(b)
+    );
+  });
+  if (cachedShared) {
+    const cloned = sanitizeBookContent({
+      ...cachedShared,
+      date: cachedShared.date || new Date().toISOString().split('T')[0],
+    });
+    return { isDuplicate: false, book: cloned, fromCache: true };
   }
 
   const freeData = await lookupBookViaFreePublicApis(targetTitle, targetAuthor);
@@ -695,11 +773,11 @@ async function researchBookCore(
   const systemPrompt = `You are the master research engine for "Read a Book", analyzing self growth, investing, personal development, business, entrepreneurship, finance, and management books.
 Your strict standards:
 - Strictly only these categories: Self-Growth, Investing, Personal Development, Business, Entrepreneurship, Finance, Management.
-- Cross check key claims, chapters, and frameworks faithfully.
-- WRITING STYLE (CRITICAL): Write in EASY, SIMPLE EVERYDAY WORDS, like explaining clearly to a close friend over coffee. Avoid heavy academic jargon; whenever a specific term or framework from the book appears, explain plainly what it means with friendly clarity so anyone on Earth understands it completely.
+- Cross check key claims, chapters, laws, rules, and frameworks faithfully.
+- WRITING STYLE (CRITICAL): Write in EASY, SIMPLE EVERYDAY WORDS, like explaining clearly to a close friend over coffee. Most original books fill 80 to 90 percent of their pages with long stretched stories; our job is to extract EVERY essential principle cleanly paired with one short crisp everyday example so any reader understands the entire book completely without needing to read the whole original!
 - ZERO HYPHENS OR DASHES (CRITICAL): Strictly DO NOT use ANY hyphen (-), en dash (–), or em dash (—) inside any prose field (subtitle, qualificationRationale, thesis, conflictNote, partTitle, keyIdea, realLifeExample, whyItMatters, keyInsights, dailyImplementation, strengthWeakness). Write "15 to 20" instead of "15-20", write "long term" instead of "long-term", and use commas or periods instead of dashes!
-- COMPREHENSIVE 15 TO 20 MINUTE DEPTH (NO LENGTH CAPS): Aim thoroughly for a genuine 15 to 20 minute deep read covering ALL essential concepts, chapters, frameworks, and mental models in the book without cutting important lessons short. Include 9 to 12 detailed parts inside "structure", 8 to 10 crystal clear "keyInsights", and 6 to 8 practical "dailyImplementation" actions.
-- Every single part in "structure" MUST include a thorough "keyIdea", a vivid everyday "realLifeExample", and a clear "whyItMatters".
+- UNRESTRICTED COMPREHENSIVE DEPTH (NO LENGTH CAPS): Never cut key concepts short to stay brief! Cover ALL major chapters, laws, principles, or rules completely (even 12 to 24 parts when a book has numbered laws/rules/chapters, or minimum 10 rich detailed parts for any standard book) plus minimum 10 crystal clear "keyInsights" and 6 to 8 practical "dailyImplementation" actions, reading deeply like a rich 15 to 25 minute complete brief.
+- Every single part in "structure" MUST include a distinct "partTitle", a thorough plain English "keyIdea", a unique short vivid everyday "realLifeExample", and a unique clear "whyItMatters".
 - Output MUST be valid JSON matching the exact schema specified below.`;
 
   const freeContextNotes = [freeData.wikiExtract, freeData.description, freeData.firstSentence]
@@ -712,7 +790,7 @@ Author: "${freeData.author || targetAuthor || 'Author'}"
 ${targetCategory ? `Preferred Category: "${targetCategory}"` : ''}
 ${freeContextNotes ? `\nVerified Catalog & Encyclopedia Notes:\n${freeContextNotes}\n` : ''}
 
-Write everything in EASY, CLEAR, COMPREHENSIVE everyday language with ZERO confusing jargon and ZERO hyphens or dashes (-, –, —). Expand every main chapter and framework fully with real life examples so the summary reads like an engaging 15 to 20 minute master brief capturing every essential idea in the book.
+Write everything in EASY, CLEAR, COMPREHENSIVE everyday language with ZERO confusing jargon and ZERO hyphens or dashes (-, –, —). Extract EVERY core concept, chapter, law, or principle thoroughly with a crisp short real life example per part so the reader truly grasps the entire book cleanly.
 
 Return ONLY a single valid JSON object with this exact structure:
 {
@@ -721,7 +799,7 @@ Return ONLY a single valid JSON object with this exact structure:
   "author": "Author Name(s)",
   "category": "One of: Self-Growth | Investing | Personal Development | Business | Entrepreneurship | Finance | Management",
   "year": ${freeData.year || 2020},
-  "readingTimeMin": 17,
+  "readingTimeMin": 19,
   "qualificationRationale": "Thorough explanation in everyday words without hyphens of why this book is widely respected and worth reading.",
   "thesis": "Clear, complete explanation in everyday words without hyphens capturing the central thesis and full scope of the book.",
   "conflictNote": "Plain English note without hyphens on whether experts agree or disagree on any point, plus practical nuances.",
@@ -734,12 +812,12 @@ Return ONLY a single valid JSON object with this exact structure:
       "partNumber": 1,
       "partTitle": "Clear Name of Part or Chapter Concept without hyphens",
       "keyIdea": "Comprehensive plain English explanation without hyphens covering the exact concept step by step so any beginner masters it fully.",
-      "realLifeExample": "Concrete everyday story illustrating this exact concept clearly in real life without hyphens.",
+      "realLifeExample": "Short crisp everyday story illustrating this exact concept clearly in real life without hyphens.",
       "whyItMatters": "Clear explanation without hyphens showing how this insight improves everyday decisions."
     }
   ],
   "keyInsights": [
-    "8 to 10 thorough, plain English takeaways without hyphens capturing every key insight from the book."
+    "10 or more thorough, plain English takeaways without hyphens capturing every key insight from the book."
   ],
   "dailyImplementation": [
     "6 to 8 specific, practical everyday actions without hyphens showing how a reader can practice each framework immediately."
@@ -757,7 +835,7 @@ Return ONLY a single valid JSON object with this exact structure:
       if (rawText) {
         const jsonMatch = rawText.match(/\{[\s\S]*\}/);
         const candidate = jsonMatch ? JSON.parse(jsonMatch[0]) : JSON.parse(rawText);
-        if (candidate && Array.isArray(candidate.structure) && candidate.structure.length >= 6) {
+        if (candidate && Array.isArray(candidate.structure) && candidate.structure.length >= 8) {
           if (scoreTitleMatchServer(String(candidate.title || ''), targetTitle) < 50) {
             candidate.title = freeData.title || targetTitle;
           }
@@ -771,7 +849,7 @@ Return ONLY a single valid JSON object with this exact structure:
               .map((p: any) => String(p?.realLifeExample || '').trim().toLowerCase())
               .filter(Boolean)
           );
-          if (exampleSet.size >= candidate.structure.length && (candidate.keyInsights?.length || 0) >= 6) {
+          if (exampleSet.size >= candidate.structure.length && (candidate.keyInsights?.length || 0) >= 8) {
             parsedData = candidate;
           }
         }
@@ -1163,7 +1241,7 @@ Return ONLY a single valid JSON object with this exact structure:
 
       const dynamicStructure: any[] = [];
       if (wikiSections.length >= 2) {
-        wikiSections.slice(0, 6).forEach((sec, idx) => {
+        wikiSections.slice(0, 16).forEach((sec, idx) => {
           const topic = sec.title.toLowerCase();
           dynamicStructure.push({
             partNumber: idx + 1,
@@ -1188,8 +1266,8 @@ Return ONLY a single valid JSON object with this exact structure:
           });
         }
       } else if (sentences.length >= 3) {
-        const sentencesPerPart = sentences.length > 14 ? 3 : 2;
-        const chunkCount = Math.min(6, Math.max(3, Math.ceil(sentences.length / sentencesPerPart)));
+        const sentencesPerPart = sentences.length > 18 ? 3 : 2;
+        const chunkCount = Math.min(12, Math.max(3, Math.ceil(sentences.length / sentencesPerPart)));
         const stageTitles = [
           'Core Perspective',
           'Understanding Key Patterns',
@@ -1197,6 +1275,10 @@ Return ONLY a single valid JSON object with this exact structure:
           'Everyday Habits and Choices',
           'Common Mistakes to Avoid',
           'Long Term Strategy',
+          'Building Steady Habits',
+          'Decision Checklists',
+          'Team and Social Context',
+          'Lasting Application',
         ];
         for (let idx = 0; idx < chunkCount; idx++) {
           const snippet = sentences.slice(idx * sentencesPerPart, (idx + 1) * sentencesPerPart).join(' ') || sentences[0];
@@ -1261,10 +1343,22 @@ Return ONLY a single valid JSON object with this exact structure:
           realLifeExample: 'Committing calmly to twenty steady pages or thirty focused practice minutes five days weekly beats occasional stressful weekend marathons.',
           whyItMatters: 'Patient consistency turns ordinary daily effort into remarkable long term outcomes.',
         },
+        {
+          partTitle: 'Choosing Clear Simple First Moves Over Overthinking',
+          keyIdea: `Too many people admire smart book frameworks indefinitely without picking one modest starting move this Tuesday morning. ${freeData.author} ideas click quickest when trimmed down into plain doable everyday experiments requiring zero pricey software or perfect timing.`,
+          realLifeExample: 'Running one twenty minute distraction silent test tomorrow morning generates instant honest personal clarity.',
+          whyItMatters: 'Simple small live trials beat months of anxious planning.',
+        },
+        {
+          partTitle: 'Maintaining Weekly Reviews So Core Lessons Stay Alive',
+          keyIdea: 'Useful insights naturally slip out of sight whenever busy weeks stack up unless refreshed gently once every seven days. A calm ten minute Sunday lookback preserves sharp habits, catches early drift, and restores joyful momentum.',
+          realLifeExample: 'Keeping one plain index card listing top three practical weekly reminders right atop Monday coffee desks.',
+          whyItMatters: 'Regular gentle reflections convert one good afternoon reading smoothly into lifetime transformation.',
+        },
       ];
 
       for (const ext of foundationalExtensions) {
-        if (dynamicStructure.length >= 8) break;
+        if (dynamicStructure.length >= 10) break;
         const isDuplicateExample = dynamicStructure.some(
           (p: any) => (p.realLifeExample || '').trim().toLowerCase() === ext.realLifeExample.trim().toLowerCase()
         );
@@ -1300,9 +1394,11 @@ Return ONLY a single valid JSON object with this exact structure:
         'Small testable seven day experiments deliver honest clarity faster than abstract daydreaming.',
         'Keeping healthy margins of time and cash stops ordinary delays from creating costly panic.',
         'Patience gives quiet good habits room to compound smoothly into surprising long term breakthroughs.',
+        'Regular short weekly checkups prevent old noisy habits from quietly drifting back.',
+        'Action tested cleanly in small steps beats waiting passively for sudden motivation.',
       ];
       for (const fi of fillerInsights) {
-        if (derivedInsights.length >= 8) break;
+        if (derivedInsights.length >= 10) break;
         pushUniqueInsight(fi);
       }
 
@@ -1312,7 +1408,7 @@ Return ONLY a single valid JSON object with this exact structure:
         author: freeData.author || targetAuthor || 'Subject Expert',
         category: resolvedCat,
         year: freeData.year || new Date().getFullYear(),
-        readingTimeMin: 16,
+        readingTimeMin: 17,
         qualificationRationale: `Prepared carefully from verified catalog overview records (${freeData.sourcesChecked.join(', ')}) inside ${resolvedCat}.`,
         thesis:
           sentences[0] ||
@@ -1341,15 +1437,15 @@ Return ONLY a single valid JSON object with this exact structure:
 
   const finalTitle = String(parsedData.title || freeData.title || targetTitle).trim();
   const rawNewBook = {
-    id: makeUniqueBookId(finalTitle, library),
-    day: Math.min(5000, Math.max(1, library.length + 1)),
+    id: parsedData.id || makeUniqueBookId(finalTitle, sharedLibrary),
+    day: Math.min(5000, Math.max(1, sharedLibrary.length + 1)),
     date: new Date().toISOString().split('T')[0],
     title: finalTitle,
     subtitle: parsedData.subtitle || '',
     author: String(parsedData.author || freeData.author || targetAuthor || 'Author').trim(),
     category: finalCategory,
     year: Number(parsedData.year) || freeData.year || new Date().getFullYear(),
-    readingTimeMin: Number(parsedData.readingTimeMin) || 16,
+    readingTimeMin: Number(parsedData.readingTimeMin) || 17,
     qualificationRationale: parsedData.qualificationRationale || 'Selected for deep practical substance and enduring usefulness.',
     thesis: parsedData.thesis || `Core lessons from ${finalTitle}.`,
     conflictNote: parsedData.conflictNote || 'Cross checked fairly against public book records.',
@@ -1367,9 +1463,9 @@ Return ONLY a single valid JSON object with this exact structure:
 
   const newBook = sanitizeBookContent(rawNewBook);
   const words = countBookWords(newBook);
-  newBook.readingTimeMin = Math.max(15, Math.min(25, Math.max(Number(newBook.readingTimeMin) || 16, Math.round(words / 100))));
+  newBook.readingTimeMin = Math.max(15, Math.min(30, Math.max(Number(newBook.readingTimeMin) || 16, Math.round(words / 100))));
 
-  return { isDuplicate: false, book: newBook };
+  return { isDuplicate: false, book: newBook, fromCache: false };
 }
 
 // POST /api/research-book (Single book endpoint)
@@ -1429,7 +1525,28 @@ app.post('/api/research-book', async (req, res) => {
   }
 });
 
-// POST /api/auto-add-books (Max 5 books per user per day, with free APIs + Gemini 2.5 Flash)
+// Helper to store/upgrade a book in server shared library without creating duplicates
+function upsertSharedBookInServerLibrary(library: any[], incomingBook: any): void {
+  if (!incomingBook || !incomingBook.title) return;
+  const normInc = normalizeBookTitle(incomingBook.title);
+  const idx = library.findIndex((b: any) => {
+    const nb = normalizeBookTitle(b.title);
+    return (
+      b.id === incomingBook.id ||
+      nb === normInc ||
+      (normInc.length > 5 && nb.length > 5 && (nb.includes(normInc) || normInc.includes(nb)))
+    );
+  });
+  if (idx >= 0) {
+    if (needsBookEnrichmentServer(library[idx]) && !needsBookEnrichmentServer(incomingBook)) {
+      library[idx] = incomingBook;
+    }
+  } else {
+    library.push(incomingBook);
+  }
+}
+
+// POST /api/auto-add-books (Max 5 books per user per day; reuses shared catalog & cached post-20 books before calling Gemini)
 app.post('/api/auto-add-books', async (req, res) => {
   try {
     const { userKey, dateKey } = sanitizeQuotaContext(req.body?.userId, req.body?.dateKey);
@@ -1447,10 +1564,13 @@ app.post('/api/auto-add-books', async (req, res) => {
 
     const specificTitle = req.body.specificTitle?.trim();
     const specificAuthor = req.body.author?.trim();
+    const userExistingTitles: string[] | undefined = Array.isArray(req.body.existingTitles)
+      ? req.body.existingTitles.map((t: any) => String(t || '').trim()).filter(Boolean)
+      : undefined;
 
     let count = specificTitle ? 1 : parseInt(req.body.count || '1', 10);
     if (isNaN(count) || count < 1) count = 1;
-    if (count > 5) count = 5; // Limit to 5 books at a time to prioritize quality over quantity
+    if (count > 5) count = 5;
 
     if (count > remainingToday) {
       return res.status(400).json({
@@ -1464,9 +1584,16 @@ app.post('/api/auto-add-books', async (req, res) => {
     const library = readLibrary();
     const candidates = readCandidates();
 
-    // Case 1: User provided a specific book title
+    // Case 1: User requested a specific book title
     if (specificTitle) {
-      const result = await researchBookCore(specificTitle, specificAuthor, req.body.category, library, false);
+      const result = await researchBookCore(
+        specificTitle,
+        specificAuthor,
+        req.body.category,
+        library,
+        false,
+        userExistingTitles
+      );
       if (result.isDuplicate || !result.book) {
         return res.status(400).json({
           error: `"${result.existingBook?.title || specificTitle}" is already in the library.`,
@@ -1474,7 +1601,7 @@ app.post('/api/auto-add-books', async (req, res) => {
         });
       }
 
-      library.push(result.book);
+      upsertSharedBookInServerLibrary(library, result.book);
       writeLibrary(library);
       const updatedUsedToday = incrementDailyQuotaServer(userKey, dateKey, 1);
 
@@ -1491,13 +1618,28 @@ app.post('/api/auto-add-books', async (req, res) => {
         totalBooks: library.length,
         dailyAddedCount: updatedUsedToday,
         dailyRemaining: Math.max(0, DAILY_BOOK_ADD_LIMIT - updatedUsedToday),
+        reusedFromSharedStorage: Boolean(result.fromCache),
         message: `Added "${result.book.title}" to library.`,
       });
     }
 
-    // Case 2: Add any number of non-duplicate books automatically using curated pool + endless free Open Library Subject discovery
+    // Case 2: Add up to 5 non-duplicate books automatically (reusing cached post-20 shared books first so zero tokens burn unnecessarily!)
     const addedBooks: any[] = [];
+    const starterNormSet = new Set((defaultStarterBooks as any[]).map((b) => normalizeBookTitle(b.title)));
+    const userOwnedNorms = (
+      userExistingTitles && userExistingTitles.length > 0
+        ? userExistingTitles
+        : library.map((b: any) => b.title)
+    )
+      .map((t: string) => normalizeBookTitle(t))
+      .filter(Boolean);
+
     const curatedPool = [
+      ...(curatedExtraBooks as any[]).map((b: any) => ({
+        title: b.title,
+        author: b.author,
+        category: b.category,
+      })),
       { title: 'Never Split the Difference', author: 'Chris Voss', category: 'Personal Development' },
       { title: 'Antifragile', author: 'Nassim Nicholas Taleb', category: 'Finance' },
       { title: 'Good to Great', author: 'Jim Collins', category: 'Business' },
@@ -1505,56 +1647,57 @@ app.post('/api/auto-add-books', async (req, res) => {
       { title: 'Shoe Dog', author: 'Phil Knight', category: 'Entrepreneurship' },
       { title: 'Deep Work', author: 'Cal Newport', category: 'Self-Growth' },
       { title: 'The Almanack of Naval Ravikant', author: 'Eric Jorgenson', category: 'Self-Growth' },
-      { title: "The Innovator's Dilemma", author: 'Clayton M. Christensen', category: 'Business' },
-      { title: 'Common Stocks and Uncommon Profits', author: 'Philip A. Fisher', category: 'Investing' },
-      { title: 'Four Thousand Weeks', author: 'Oliver Burkeman', category: 'Self-Growth' },
-      { title: 'Essentialism', author: 'Greg McKeown', category: 'Self-Growth' },
       { title: "Man's Search for Meaning", author: 'Viktor E. Frankl', category: 'Self-Growth' },
-      { title: 'Drive', author: 'Daniel H. Pink', category: 'Business' },
-      { title: 'Thinking in Bets', author: 'Annie Duke', category: 'Investing' },
-      { title: 'Rework', author: 'Jason Fried & David Heinemeier Hansson', category: 'Entrepreneurship' },
       { title: 'Zero to One', author: 'Peter Thiel', category: 'Entrepreneurship' },
       { title: 'High Output Management', author: 'Andrew S. Grove', category: 'Management' },
       { title: 'The Lean Startup', author: 'Eric Ries', category: 'Entrepreneurship' },
       { title: 'Influence', author: 'Robert B. Cialdini', category: 'Personal Development' },
-      { title: 'The Millionaire Next Door', author: 'Thomas J. Stanley', category: 'Finance' },
       { title: 'Principles', author: 'Ray Dalio', category: 'Management' },
-      { title: 'The Little Book of Common Sense Investing', author: 'John C. Bogle', category: 'Investing' },
-      { title: 'Mindset', author: 'Carol S. Dweck', category: 'Self-Growth' },
-      { title: 'The 7 Habits of Highly Effective People', author: 'Stephen R. Covey', category: 'Personal Development' },
-      { title: 'Start with Why', author: 'Simon Sinek', category: 'Business' },
-      { title: 'Grit', author: 'Angela Duckworth', category: 'Self-Growth' },
-      { title: 'Measure What Matters', author: 'John Doerr', category: 'Management' },
-      { title: 'The E-Myth Revisited', author: 'Michael E. Gerber', category: 'Business' },
     ];
 
-    const pickedQueue: Array<{ title: string; author?: string; category?: string }> = [];
-    const alreadyQueued = (title: string) => {
+    const pickedQueue: Array<{ title: string; author?: string; category?: string; cachedBook?: any }> = [];
+    const alreadyOwnedOrQueued = (title: string) => {
       const n = normalizeBookTitle(title);
       if (!n) return true;
-      const inLib = library.some((b: any) => {
-        const nb = normalizeBookTitle(b.title);
-        return nb === n || (n.length > 5 && nb.length > 5 && (nb.includes(n) || n.includes(nb)));
-      });
-      if (inLib) return true;
+      if (titleMatchesAnyNorm(n, userOwnedNorms)) return true;
       return pickedQueue.some((p) => normalizeBookTitle(p.title) === n);
     };
 
-    for (const c of candidates) {
+    // Priority A: Reuse verified high-quality post-20 books already sitting in shared storage!
+    for (const cached of library) {
       if (pickedQueue.length >= count) break;
-      if (c?.title && !alreadyQueued(c.title)) {
-        pickedQueue.push({ title: c.title, author: c.author, category: c.category });
+      if (!cached || !cached.title) continue;
+      const nc = normalizeBookTitle(cached.title);
+      if (starterNormSet.has(nc)) continue;
+      if (isCorruptedBookAliasServer(cached) === 'subtle-art') continue;
+      if (needsBookEnrichmentServer(cached)) continue;
+      if (!alreadyOwnedOrQueued(cached.title)) {
+        pickedQueue.push({
+          title: cached.title,
+          author: cached.author,
+          category: cached.category,
+          cachedBook: cached,
+        });
       }
     }
 
+    // Priority B: Curated extra high-depth books (zero token burn!)
     for (const c of curatedPool) {
       if (pickedQueue.length >= count) break;
-      if (!alreadyQueued(c.title)) {
+      if (!alreadyOwnedOrQueued(c.title)) {
         pickedQueue.push(c);
       }
     }
 
-    // Endless Open Library subject discovery when curated pool is exhausted
+    // Priority C: Candidate backlog
+    for (const c of candidates) {
+      if (pickedQueue.length >= count) break;
+      if (c?.title && !alreadyOwnedOrQueued(c.title)) {
+        pickedQueue.push({ title: c.title, author: c.author, category: c.category });
+      }
+    }
+
+    // Priority D: Endless Open Library subject discovery when curated + shared pool are exhausted
     if (pickedQueue.length < count) {
       const subjectMap = [
         { subject: 'personal_development', category: 'Personal Development' },
@@ -1568,9 +1711,9 @@ app.post('/api/auto-add-books', async (req, res) => {
         { subject: 'economics', category: 'Finance' },
         { subject: 'psychology', category: 'Self-Growth' },
       ];
-      const baseOffset = Math.max(0, library.length - 20);
+      const baseOffset = Math.max(0, userOwnedNorms.length - 20);
       for (let s = 0; s < subjectMap.length && pickedQueue.length < count; s++) {
-        const entry = subjectMap[(s + library.length) % subjectMap.length];
+        const entry = subjectMap[(s + userOwnedNorms.length) % subjectMap.length];
         const offset = (baseOffset + s * 9) % 150;
         const subjectData = await fetchJsonSafe(
           `https://openlibrary.org/subjects/${entry.subject}.json?limit=40&offset=${offset}`,
@@ -1581,7 +1724,7 @@ app.post('/api/auto-add-books', async (req, res) => {
           if (pickedQueue.length >= count) break;
           const wTitle = typeof work?.title === 'string' ? work.title.trim() : '';
           if (!wTitle || wTitle.length < 3 || wTitle.length > 140) continue;
-          if (!alreadyQueued(wTitle)) {
+          if (!alreadyOwnedOrQueued(wTitle)) {
             const wAuthor =
               (Array.isArray(work.authors) && work.authors[0]?.name) || 'Book Author';
             pickedQueue.push({ title: wTitle, author: wAuthor, category: entry.category });
@@ -1590,14 +1733,33 @@ app.post('/api/auto-add-books', async (req, res) => {
       }
     }
 
-    // Research sequentially/cleanly so each added book gets deep, thorough quality without shortcuts
     for (const item of pickedQueue) {
-      const result = await researchBookCore(item.title, item.author, item.category, library, false);
+      if (item.cachedBook) {
+        const cleanCached = sanitizeBookContent({
+          ...item.cachedBook,
+          day: Math.min(5000, Math.max(1, userOwnedNorms.length + addedBooks.length + 1)),
+          date: new Date().toISOString().split('T')[0],
+        });
+        addedBooks.push(cleanCached);
+        userOwnedNorms.push(normalizeBookTitle(cleanCached.title));
+        continue;
+      }
+
+      const result = await researchBookCore(
+        item.title,
+        item.author,
+        item.category,
+        library,
+        false,
+        userExistingTitles
+          ? [...userExistingTitles, ...addedBooks.map((a) => a.title)]
+          : undefined
+      );
       if (!result.isDuplicate && result.book) {
-        result.book.id = makeUniqueBookId(result.book.title, library);
-        result.book.day = Math.min(5000, Math.max(1, library.length + 1));
-        library.push(result.book);
+        result.book.day = Math.min(5000, Math.max(1, userOwnedNorms.length + addedBooks.length + 1));
+        upsertSharedBookInServerLibrary(library, result.book);
         addedBooks.push(result.book);
+        userOwnedNorms.push(normalizeBookTitle(result.book.title));
       }
     }
 
@@ -1632,7 +1794,7 @@ app.post('/api/auto-add-books', async (req, res) => {
   }
 });
 
-// POST /api/upgrade-books - Upgrades previously user-added books with deeper 15-20 min easy-wording hyphen-free summaries
+// POST /api/upgrade-books - Upgrades previously user-added books using canonical/shared cache or fresh deep synthesis
 app.post('/api/upgrade-books', async (req, res) => {
   try {
     const incomingBooks = Array.isArray(req.body?.books) ? req.body.books : [];
@@ -1646,7 +1808,7 @@ app.post('/api/upgrade-books', async (req, res) => {
     const idReplacements: Record<string, string> = {};
     let libraryChanged = false;
 
-    for (const raw of incomingBooks.slice(0, 15)) {
+    for (const raw of incomingBooks.slice(0, 20)) {
       if (!raw || !raw.title) continue;
 
       const canonicalMatch = findCanonicalBookMatchServer(raw, allCanonical);
@@ -1666,7 +1828,7 @@ app.post('/api/upgrade-books', async (req, res) => {
           idReplacements[raw.id] = targetId;
         }
       } else {
-        const resCore = await researchBookCore(raw.title, raw.author, raw.category, [], false);
+        const resCore = await researchBookCore(raw.title, raw.author, raw.category, library, false, []);
         enrichedBook = sanitizeBookContent({
           ...(resCore.book || raw),
           id: raw.id,
@@ -1688,6 +1850,9 @@ app.post('/api/upgrade-books', async (req, res) => {
       );
       if (libIdx >= 0) {
         library[libIdx] = enrichedBook;
+        libraryChanged = true;
+      } else {
+        library.push(enrichedBook);
         libraryChanged = true;
       }
     }

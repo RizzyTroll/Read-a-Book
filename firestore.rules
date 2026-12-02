@@ -179,6 +179,102 @@ service cloud.firestore {
         data.updatedAt is timestamp;
     }
 
+    function isValidSharedBook(data, bookId) {
+      return data.keys().hasAll([
+          'bookId',
+          'normalizedTitle',
+          'title',
+          'subtitle',
+          'author',
+          'category',
+          'year',
+          'readingTimeMin',
+          'qualificationRationale',
+          'thesis',
+          'conflictNote',
+          'sourcesChecked',
+          'structure',
+          'keyInsights',
+          'dailyImplementation',
+          'strengthWeakness',
+          'qualityVersion',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'bookId',
+          'normalizedTitle',
+          'title',
+          'subtitle',
+          'author',
+          'category',
+          'year',
+          'readingTimeMin',
+          'qualificationRationale',
+          'thesis',
+          'conflictNote',
+          'sourcesChecked',
+          'structure',
+          'keyInsights',
+          'dailyImplementation',
+          'strengthWeakness',
+          'qualityVersion',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.bookId is string &&
+        isValidId(data.bookId) &&
+        data.bookId == bookId &&
+        data.normalizedTitle is string &&
+        data.normalizedTitle.size() >= 2 &&
+        data.normalizedTitle.size() <= 300 &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 300 &&
+        data.subtitle is string &&
+        data.subtitle.size() <= 300 &&
+        data.author is string &&
+        data.author.size() >= 1 &&
+        data.author.size() <= 200 &&
+        data.category is string &&
+        isValidCategory(data.category) &&
+        data.year is number &&
+        data.year >= 1400 &&
+        data.year <= 2100 &&
+        data.readingTimeMin is number &&
+        data.readingTimeMin >= 15 &&
+        data.readingTimeMin <= 120 &&
+        data.qualificationRationale is string &&
+        data.qualificationRationale.size() >= 1 &&
+        data.qualificationRationale.size() <= 10000 &&
+        data.thesis is string &&
+        data.thesis.size() >= 1 &&
+        data.thesis.size() <= 10000 &&
+        data.conflictNote is string &&
+        data.conflictNote.size() <= 10000 &&
+        data.sourcesChecked is list &&
+        data.sourcesChecked.size() <= 25 &&
+        (data.sourcesChecked.size() == 0 || data.sourcesChecked[0] is string) &&
+        data.structure is list &&
+        data.structure.size() >= 8 &&
+        data.structure.size() <= 100 &&
+        data.structure[0] is map &&
+        data.keyInsights is list &&
+        data.keyInsights.size() >= 6 &&
+        data.keyInsights.size() <= 100 &&
+        data.keyInsights[0] is string &&
+        data.dailyImplementation is list &&
+        data.dailyImplementation.size() <= 100 &&
+        (data.dailyImplementation.size() == 0 || data.dailyImplementation[0] is string) &&
+        data.strengthWeakness is string &&
+        data.strengthWeakness.size() <= 20000 &&
+        data.qualityVersion is number &&
+        data.qualityVersion >= 1 &&
+        data.qualityVersion <= 1000 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
     function isValidReadProgress(data, userId, bookId) {
       return data.keys().hasAll(['uid', 'bookId', 'read', 'readAt', 'category', 'updatedAt']) &&
         data.keys().hasOnly(['uid', 'bookId', 'read', 'readAt', 'category', 'updatedAt']) &&
@@ -214,6 +310,44 @@ service cloud.firestore {
     }
 
     // 4. Collection Rules
+
+    // Shared Community Book Summaries Cache (Zero PII; reusable across all users to save tokens)
+    match /sharedBooks/{bookId} {
+      allow get: if isValidId(bookId);
+      allow list: if isSignedIn() && existing().qualityVersion >= 1;
+      allow create: if isSignedIn() &&
+        isValidId(bookId) &&
+        isValidSharedBook(incoming(), bookId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isSignedIn() &&
+        isValidId(bookId) &&
+        isValidSharedBook(incoming(), bookId) &&
+        incoming().bookId == existing().bookId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().qualityVersion >= existing().qualityVersion &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'normalizedTitle',
+          'title',
+          'subtitle',
+          'author',
+          'category',
+          'year',
+          'readingTimeMin',
+          'qualificationRationale',
+          'thesis',
+          'conflictNote',
+          'sourcesChecked',
+          'structure',
+          'keyInsights',
+          'dailyImplementation',
+          'strengthWeakness',
+          'qualityVersion',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
 
     // Unique Username Reservation (Zero PII; get only; write-once via atomic transaction)
     match /usernames/{username} {

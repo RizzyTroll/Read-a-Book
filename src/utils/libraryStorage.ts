@@ -1,5 +1,7 @@
 import { Book } from '../types';
-import { hasProseHyphens, sanitizeBookContent } from './textSanitizer';
+import { countBookWords, hasProseHyphens, sanitizeBookContent } from './textSanitizer';
+
+export const CURRENT_BOOK_QUALITY_VERSION = 3;
 
 const STORAGE_KEY = 'read_a_book_permanent_library_v1';
 
@@ -40,7 +42,7 @@ export function normalizeTitle(title: string): string {
 }
 
 const CORRUPT_OR_TRIVIA_PATTERN =
-  /50\s*f\*?cks\s*off\s*course|new\s+york\s+times\s+(and\s+globe|best\s*seller|bestseller)|globe\s+and\s+mail\s+bestseller|is\s+a\s+\d{4}\s+non-fiction\s+book\s+by/i;
+  /50\s*f\*?cks\s*off\s*course|50\s*fucks\s*off\s*course|new\s+york\s+times\s+(and\s+globe|best\s*seller|bestseller)|globe\s+and\s+mail\s+bestseller|is\s+a\s+\d{4}\s+non-fiction\s+book\s+by/i;
 
 /**
  * Computes a deterministic richness score for a book summary so updated starter
@@ -61,6 +63,11 @@ export function getBookDetailScore(book: Partial<Book> | null | undefined): numb
   const uniqueWhy = new Set(
     structure
       .map((p) => (p?.whyItMatters || '').trim().toLowerCase())
+      .filter(Boolean)
+  ).size;
+  const uniquePartTitles = new Set(
+    structure
+      .map((p) => (p?.partTitle || '').trim().toLowerCase())
       .filter(Boolean)
   ).size;
 
@@ -93,6 +100,7 @@ export function getBookDetailScore(book: Partial<Book> | null | undefined): numb
     cleanProseBonus +
     qualityBonus +
     structure.length * 1000 +
+    uniquePartTitles * 600 +
     uniqueExamples * 800 +
     uniqueWhy * 400 +
     insights.length * 150 +
@@ -114,12 +122,18 @@ export function isCorruptedBookAlias(book: Partial<Book> | null | undefined): 's
   const titleNorm = normalizeTitle(book.title || '');
   const subNorm = normalizeTitle(book.subtitle || '');
 
+  const isCleanFullSubtleArt =
+    titleNorm.includes('thesubtleartofnotgivingaf') || titleNorm.includes('subtleartofnotgivingaf');
+
   if (
-    titleNorm.includes('50fcksoffcourse') ||
-    titleNorm.includes('50fucksoffcourse') ||
-    idNorm.includes('50fcksoffcourse') ||
+    titleNorm.includes('50fck') ||
+    titleNorm.includes('50fuck') ||
+    idNorm.includes('50fck') ||
+    idNorm.includes('50fuck') ||
+    (titleNorm.includes('offcourse') && (subNorm.includes('subtleart') || titleNorm.includes('50'))) ||
     (titleNorm.includes('50') && subNorm.includes('subtleart')) ||
-    (titleNorm.includes('offcourse') && subNorm.includes('subtleart'))
+    (!isCleanFullSubtleArt && (titleNorm === 'thesubtleart' || titleNorm === 'subtleart')) ||
+    (!isCleanFullSubtleArt && idNorm === 'thesubtleart')
   ) {
     return 'subtle-art';
   }
@@ -162,10 +176,19 @@ export function needsBookEnrichment(book: Partial<Book> | null | undefined): boo
   if (hasProseHyphens(book)) return true;
 
   const parts = Array.isArray(book.structure) ? book.structure : [];
-  if (parts.length < 8 || (book.readingTimeMin || 0) < 15) return true;
+  if (parts.length < 10 || (book.readingTimeMin || 0) < 15 || countBookWords(book) < 1150) {
+    return true;
+  }
 
   const insights = Array.isArray(book.keyInsights) ? book.keyInsights : [];
-  if (insights.length < 6) return true;
+  if (insights.length < 10) return true;
+
+  const partTitles = parts
+    .map((p) => (p?.partTitle || '').trim().toLowerCase())
+    .filter(Boolean);
+  if (partTitles.length < parts.length || new Set(partTitles).size < parts.length) {
+    return true;
+  }
 
   const examples = parts
     .map((p) => (p?.realLifeExample || '').trim().toLowerCase())
@@ -178,6 +201,17 @@ export function needsBookEnrichment(book: Partial<Book> | null | undefined): boo
     .map((p) => (p?.whyItMatters || '').trim().toLowerCase())
     .filter(Boolean);
   if (whys.length < parts.length || new Set(whys).size < Math.max(2, parts.length - 1)) {
+    return true;
+  }
+
+  const titleNorm = normalizeTitle(book.title || '');
+  if (titleNorm.includes('48lawsofpower')) {
+    const joined = JSON.stringify(parts);
+    if (parts.length < 16 || !joined.includes('Law 48')) {
+      return true;
+    }
+  }
+  if (titleNorm.includes('12rulesforlife') && parts.length < 12) {
     return true;
   }
 

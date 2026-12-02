@@ -17,5 +17,7 @@
 8. **Cross-User Library Theft**: User B queries `collection(db, 'users/aliceUid/books')` -> Denied (`request.auth.uid == userId && existing().uid == request.auth.uid`).
 9. **Spoofed UID in Book Payload**: User A sets `{ uid: 'someoneElse' }` inside `/users/aliceUid/books/b1` -> Denied (`data.uid == userId`).
 10. **Forged Timestamp Injection**: Client submits `{ createdAt: new Date(2000, 0, 1) }` instead of `serverTimestamp()` -> Denied (`incoming().createdAt == request.time`).
-11. **Denial-of-Wallet String/Array Bloat**: Client submits 50KB `thesis` or 500 elements in `keyInsights` -> Denied (`.size() <= 1500` and `.size() <= 20`).
-12. **Unauthenticated Write**: Anonymous/signed-out client writes to `/users/any/readProgress/b1` -> Denied (`isSignedIn()` fails).
+5. **Shared Catalog Quality Ratchet (`/sharedBooks/{bookId}`)**: Zero PII allowed (`hasAll` + `hasOnly` strict allowlist), minimum quality floor (`structure.size() >= 8`, `readingTimeMin >= 15`), `qualityVersion` monotonically non-decreasing (`incoming().qualityVersion >= existing().qualityVersion`), and `allow delete: if false`.
+6. **Denial-of-Wallet String/Array Bloat**: Client submits oversized `thesis` (>10KB) or >100 elements -> Denied.
+7. **Unauthenticated Write**: Anonymous/signed-out client writes to `/users/any/readProgress/b1` or `/sharedBooks/b1` -> Denied (`isSignedIn()` fails).
+
